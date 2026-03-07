@@ -1,98 +1,135 @@
-# Logiq Configuration File
-# Environment: production | development | testing
+# Logiq Bot Configuration - STOAT ONLY
+# This bot is designed exclusively for Stoat.chat
 
 bot:
-  token: "${DISCORD_BOT_TOKEN}"
-  prefix: "/"  # Slash commands only
-  status: "online"
-  activity: "Managing your community"
-  activity_type: "watching"  # playing, watching, listening, streaming
+  # Stoat bot credentials (get from https://stoat.chat/developers)
+  token: "${STOAT_BOT_TOKEN}"
+  prefix: "!"
+  case_insensitive: true
 
+# ========== STOAT API (ONLY) ==========
+stoat:
+  api_base: "https://api.revolt.chat"
+  ws_url: "wss://ws.revolt.chat"
+  timeout: 30
+
+# Database Configuration
 database:
   mongodb_uri: "${MONGODB_URI}"
   database_name: "Logiq"
   pool_size: 10
 
-logging:
-  level: "INFO"  # DEBUG, INFO, WARNING, ERROR, CRITICAL
-  file: "logs/bot.log"
-  format: "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s"
-  date_format: "%Y-%m-%d %H:%M:%S"
+# ========== ROLLOUT CONFIGURATION ==========
+rollout:
+  # Rollout phases: internal | beta | gradual | stable
+  features:
+    verification: "stable"        # 100% of servers
+    moderation: "stable"          # 100% of servers
+    economy: "gradual"            # 50% of servers
+    leveling: "gradual"           # 50% of servers
+    tickets: "beta"               # 25% whitelist
+    giveaways: "beta"             # 25% whitelist
+    social_alerts: "stable"       # 100% of servers
+    ai_chat: "stable"             # 100% of servers
 
+  # Gradual rollout percentages
+  percentages:
+    economy: 50
+    leveling: 50
+    tickets: 25
+    giveaways: 25
+    social_alerts: 100
+    ai_chat: 100
+
+  # Beta whitelist (servers with early access)
+  whitelist:
+    tickets: []       # Add server IDs here
+    giveaways: []
+
+  # Blacklist (servers blocked from features)
+  blacklist:
+    economy: []
+    social_alerts: []
+
+# ========== FEATURE MODULES ==========
 modules:
   verification:
     enabled: true
-    welcome_channel: null
-    verified_role: null
-    verification_type: "button"  # button, captcha, oauth
+    default_method: "dm"
+    default_type: "button"
 
   moderation:
     enabled: true
-    log_channel: null
-    auto_mod:
-      spam_detection: true
-      toxicity_filter: false
-      max_mentions: 5
-      max_emojis: 10
-
-  roles:
-    enabled: true
-    self_assign: true
-    reaction_roles: true
+    log_actions: true
+    max_warnings: 3
 
   leveling:
     enabled: true
     xp_per_message: 10
-    xp_cooldown: 60  # seconds
-    voice_xp_rate: 5  # per minute
+    xp_cooldown: 60
+    level_up_multiplier: 1.5
+    max_level: 100
 
   economy:
     enabled: true
-    currency_name: "ProgrammiCoin"
-    currency_symbol: "💎"
+    currency_name: "Coins"
+    currency_symbol: "coins"
     starting_balance: 1000
     daily_reward: 100
 
-  ai_chat:
-    enabled: false
-    provider: "openai"  # openai, anthropic
-    api_key: ""
-    model: "gpt-4"
-    max_tokens: 500
-    temperature: 0.7
+  music:
+    enabled: true
+    max_queue_size: 100
+    voice_enabled: false  # Awaiting Stoat voice API
 
   tickets:
     enabled: true
-    ticket_category: null
-    support_role: null
+    max_open_per_user: 3
+    auto_close_days: 7
 
-  analytics:
+  giveaways:
     enabled: true
-    report_channel: null
-    report_interval: 604800  # 7 days in seconds
+    min_duration: 300
+    max_duration: 2592000
 
-  games:
+  social_alerts:
     enabled: true
-    betting_enabled: true
+    check_interval: 300
 
+  ai_chat:
+    enabled: true
+    provider: "openai"          # openai | anthropic
+    model_openai: "gpt-3.5-turbo"
+    model_anthropic: "claude-haiku-4-5-20251001"
+
+# Logging
+logging:
+  level: "INFO"
+  file: "logs/logiq.log"
+  max_bytes: 10485760
+  backup_count: 5
+
+# Web dashboard API (optional — exposes /health /info /stats on port 8000)
+# Set enabled: true if you want the website status page to fetch live data.
 web:
-  enabled: true
+  enabled: false            # set true to activate the FastAPI server
   host: "0.0.0.0"
   port: 8000
   cors_origins:
+    - "https://stoatmod.vercel.app"
     - "http://localhost:3000"
-    - "https://yourdomain.com"
 
-redis:
-  enabled: false
-  host: "localhost"
-  port: 6379
-  db: 0
-  password: null
+# Environment
+environment: "${ENVIRONMENT}"
 
-api_keys:
-  openai: ""
-  anthropic: ""
-  youtube: ""
-  spotify_client_id: ""
-  spotify_client_secret: ""
+# Security
+security:
+  rate_limit_per_user: 10
+  filter_spam: true
+  allow_dms: true
+
+# Status
+presence:
+  status: "online"
+  activity_type: "playing"
+  activity_text: "Stoat.chat"

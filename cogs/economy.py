@@ -1,240 +1,280 @@
 """
-Economy Cog for Logiq
-Virtual currency system with shop and gambling
+Economy Cog — StoatMod
+Virtual currency: daily rewards, balance, transfers, leaderboard.
+
+Commands (all public unless noted):
+  !daily          — Claim daily reward
+  !bal [user]     — Check balance  (replaces conflicted !balance)
+  !balance [user] — Alias for !bal
+  !give <user> <amount>  — Give currency (Admin)
+  !pay <user> <amount>   — Transfer between users
+  !eco-lb         — Economy leaderboard
 """
 
-import discord
-from discord import app_commands
-from discord.ext import commands
-from datetime import datetime, timedelta
-from typing import Optional
 import logging
-import random
+import os
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Any, Optional
 
+from adapters.cog_base import AdaptedCog, app_command
 from utils.embeds import EmbedFactory, EmbedColor
-from utils.permissions import is_admin
-from database.db_manager import DatabaseManager
+from utils.converters import UserConverter
+import database.supabase as supa
 
 logger = logging.getLogger(__name__)
 
 
-class Economy(commands.Cog):
-    """Economy system cog"""
+class Economy(AdaptedCog):
+    """Economy system — Stoat-only, Supabase-backed"""
 
-    def __init__(self, bot: commands.Bot, db: DatabaseManager, config: dict):
-        self.bot = bot
-        self.db = db
-        self.config = config
-        self.module_config = config.get('modules', {}).get('economy', {})
-        self.currency_symbol = self.module_config.get('currency_symbol', '💎')
-        self.currency_name = self.module_config.get('currency_name', 'ProgrammiCoin')
+    def __init__(self, adapter, db, config: dict):
+        super().__init__(adapter, db, config)
+        self.module_config = config.get("modules", {}).get("economy", {})
+        self.currency_symbol = self.module_config.get("currency_symbol", "💎")
+        self.currency_name   = self.module_config.get("currency_name",   "Coins")
+        self.daily_reward    = self.module_config.get("daily_reward",    100)
+        self.starting_bal    = self.module_config.get("starting_balance", 1000)
 
-    # NOTE: /balance command has been moved to games.py as PUBLIC command
+    # ── helpers ────────────────────────────────────────────────────────────────
 
-    @app_commands.command(name="daily", description="Claim your daily reward (Admin)")
-    @is_admin()
-    async def daily(self, interaction: discord.Interaction):
-        """Claim daily reward"""
-        user_data = await self.db.get_user(interaction.user.id, interaction.guild.id)
-        if not user_data:
-            user_data = await self.db.create_user(interaction.user.id, interaction.guild.id)
+    async def _ensure_member(self, server_id: str, user_id: str) -> Dict[str, Any]:
+        """Upsert member row and return it."""
+        sb = await supa.get_client()
+        await supa.on_account_create(user_id)
+        res = await (sb.table("server_members")
+                       .upsert({"server_id": server_id, "user_id": user_id,
+                                "balance": self.starting_bal},
+                               on_conflict="server_id,user_id",
+                               ignore_duplicates=True)
+                       .execute())
+        # Fetch fresh row after upsert
+        fetch = await (sb.table("server_members")
+                         .select("balance,last_daily_at,display_name")
+                         .eq("server_id", server_id)
+                         .eq("user_id", user_id)
+                         .maybe_single()
+                         .execute())
+        return fetch.data or {"balance": self.starting_bal}
 
-        last_daily = user_data.get('last_daily', 0)
-        current_time = datetime.utcnow().timestamp()
-        cooldown = self.module_config.get('daily_cooldown', 86400)
+    async def _is_admin(self, server_id: str, user_id: str) -> bool:
+        if user_id == os.getenv("BOT_OWNER_ID", ""):
+            return True
+        try:
+            sb = await supa.get_client()
+            res = await (sb.table("server_members")
+                           .select("is_admin,is_owner")
+                           .eq("server_id", server_id)
+                           .eq("user_id", user_id)
+                           .maybe_single()
+                           .execute())
+            return bool(res and res.data and (res.data.get("is_admin") or res.data.get("is_owner")))
+        except Exception:
+            return False
 
-        if current_time - last_daily < cooldown:
-            time_left = cooldown - (current_time - last_daily)
-            hours = int(time_left // 3600)
-            minutes = int((time_left % 3600) // 60)
+    # ── daily ──────────────────────────────────────────────────────────────────
 
-            await interaction.response.send_message(
-                embed=EmbedFactory.warning(
-                    "Cooldown Active",
-                    f"You can claim your daily reward in **{hours}h {minutes}m**"
+    @app_command(name="daily", description="Claim your daily reward")
+    async def daily(self, interaction: Dict[str, Any]):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        user_id    = interaction["user_id"]
+
+        try:
+            member = await self._ensure_member(server_id, user_id)
+            last   = member.get("last_daily_at")
+            now    = datetime.now(timezone.utc)
+
+            if last:
+                last_dt = datetime.fromisoformat(last)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                if now - last_dt < timedelta(hours=20):
+                    remaining = timedelta(hours=20) - (now - last_dt)
+                    h, rem = divmod(int(remaining.total_seconds()), 3600)
+                    m = rem // 60
+                    return await self.send_embed(
+                        channel_id, "⏳ Already Claimed",
+                        f"Come back in **{h}h {m}m** for your next daily reward.",
+                        EmbedColor.WARNING
+                    )
+
+            new_bal = member.get("balance", self.starting_bal) + self.daily_reward
+            await on_balance_change_helper(server_id, user_id, self.daily_reward, new_bal, "daily")
+
+            sb = await supa.get_client()
+            await (sb.table("server_members")
+                     .update({"last_daily_at": now.isoformat()})
+                     .eq("server_id", server_id)
+                     .eq("user_id", user_id)
+                     .execute())
+
+            embed = EmbedFactory.create(
+                title="Daily Reward Claimed!",
+                description=(
+                    f"You received **{self.currency_symbol} {self.daily_reward}**!\n"
+                    f"New balance: **{self.currency_symbol} {new_bal:,}**"
                 ),
-                ephemeral=True
+                color=EmbedColor.SUCCESS,
             )
-            return
+            await self.send_message(channel_id, embed=embed)
 
-        daily_amount = self.module_config.get('daily_reward', 100)
-        await self.db.add_balance(interaction.user.id, interaction.guild.id, daily_amount)
-        await self.db.update_user(interaction.user.id, interaction.guild.id, {'last_daily': current_time})
+        except Exception as e:
+            logger.error(f"[daily] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
 
-        new_balance = user_data.get('balance', 0) + daily_amount
+    # ── balance ────────────────────────────────────────────────────────────────
 
-        embed = EmbedFactory.success(
-            "Daily Reward Claimed!",
-            f"You received **{self.currency_symbol} {daily_amount:,}**!\n\n"
-            f"New balance: **{self.currency_symbol} {new_balance:,}**"
-        )
-        await interaction.response.send_message(embed=embed)
-        logger.info(f"{interaction.user} claimed daily reward in {interaction.guild}")
-
-    @app_commands.command(name="give", description="Give currency to another user (Admin)")
-    @app_commands.describe(
-        user="User to give to",
-        amount="Amount to give"
-    )
-    @is_admin()
-    async def give(self, interaction: discord.Interaction, user: discord.Member, amount: int):
-        """Give currency to user"""
-        if amount <= 0:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Amount", "Amount must be positive"),
-                ephemeral=True
-            )
-            return
-
-        if user.id == interaction.user.id:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Target", "You can't give currency to yourself"),
-                ephemeral=True
-            )
-            return
-
-        if user.bot:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Target", "You can't give currency to bots"),
-                ephemeral=True
-            )
-            return
-
-        # Check if sender has enough balance
-        sender_data = await self.db.get_user(interaction.user.id, interaction.guild.id)
-        if not sender_data:
-            sender_data = await self.db.create_user(interaction.user.id, interaction.guild.id)
-
-        if sender_data.get('balance', 0) < amount:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Insufficient Funds", "You don't have enough currency"),
-                ephemeral=True
-            )
-            return
-
-        # Transfer currency
-        await self.db.remove_balance(interaction.user.id, interaction.guild.id, amount)
-        await self.db.add_balance(user.id, interaction.guild.id, amount)
-
-        embed = EmbedFactory.success(
-            "Transfer Complete",
-            f"{interaction.user.mention} gave **{self.currency_symbol} {amount:,}** to {user.mention}"
-        )
-        await interaction.response.send_message(embed=embed)
-        logger.info(f"{interaction.user} gave {amount} to {user}")
-
-    @app_commands.command(name="coinflip-bet", description="Flip a coin and bet currency (Admin)")
-    @app_commands.describe(
-        amount="Amount to bet",
-        choice="Heads or Tails"
-    )
-    @is_admin()
-    async def coinflip(self, interaction: discord.Interaction, amount: int, choice: str):
-        """Coinflip gambling"""
-        if amount <= 0:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Amount", "Amount must be positive"),
-                ephemeral=True
-            )
-            return
-
-        choice = choice.lower()
-        if choice not in ['heads', 'tails', 'h', 't']:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Choice", "Choose 'heads' or 'tails'"),
-                ephemeral=True
-            )
-            return
-
-        # Normalize choice
-        choice = 'heads' if choice in ['heads', 'h'] else 'tails'
-
-        # Check balance
-        user_data = await self.db.get_user(interaction.user.id, interaction.guild.id)
-        if not user_data:
-            user_data = await self.db.create_user(interaction.user.id, interaction.guild.id)
-
-        if user_data.get('balance', 0) < amount:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Insufficient Funds", "You don't have enough currency"),
-                ephemeral=True
-            )
-            return
-
-        # Flip coin
-        result = random.choice(['heads', 'tails'])
-        won = result == choice
-
-        if won:
-            await self.db.add_balance(interaction.user.id, interaction.guild.id, amount)
-            new_balance = user_data.get('balance', 0) + amount
-            embed = EmbedFactory.success(
-                "🎉 You Won!",
-                f"The coin landed on **{result}**!\n\n"
-                f"You won **{self.currency_symbol} {amount:,}**!\n"
-                f"New balance: **{self.currency_symbol} {new_balance:,}**"
-            )
+    @app_command(name="bal", description="Check your (or another user's) balance",
+                 usage="!bal [user_id]")
+    async def bal(self, interaction: Dict[str, Any], user_id: Optional[str] = None):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        if user_id is not None:
+            target = UserConverter.parse_user_id(user_id)
+            if not target:
+                return await self.send_embed(
+                    channel_id, "Invalid User",
+                    "Please use a mention or ULID, not a username.\nExample: `!bal <@01KH...>`",
+                    EmbedColor.ERROR
+                )
         else:
-            await self.db.remove_balance(interaction.user.id, interaction.guild.id, amount)
-            new_balance = user_data.get('balance', 0) - amount
-            embed = EmbedFactory.error(
-                "You Lost!",
-                f"The coin landed on **{result}**!\n\n"
-                f"You lost **{self.currency_symbol} {amount:,}**!\n"
-                f"New balance: **{self.currency_symbol} {new_balance:,}**"
+            target = interaction["user_id"]
+
+        try:
+            member = await self._ensure_member(server_id, target)
+            balance = member.get("balance", 0)
+            is_self = (target == interaction["user_id"])
+            desc = (
+                f"Your balance: **{self.currency_symbol} {balance:,}**"
+                if is_self
+                else f"Balance: **{self.currency_symbol} {balance:,}**"
             )
-
-        await interaction.response.send_message(embed=embed)
-
-    @app_commands.command(name="shop", description="View the server shop (Admin)")
-    @is_admin()
-    async def shop(self, interaction: discord.Interaction):
-        """View shop"""
-        items = await self.db.get_shop_items(interaction.guild.id)
-
-        if not items:
-            await interaction.response.send_message(
-                embed=EmbedFactory.info("Empty Shop", "The shop is currently empty"),
-                ephemeral=True
+            embed = EmbedFactory.create(
+                title="Balance",
+                description=desc,
+                color=EmbedColor.ECONOMY,
             )
-            return
+            await self.send_message(channel_id, embed=embed)
+        except Exception as e:
+            logger.error(f"[bal] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
 
-        description = ""
-        for item in items[:25]:
-            description += f"**{item['name']}** - {self.currency_symbol} {item['price']:,}\n"
-            description += f"  *{item['description']}*\n\n"
+    @app_command(name="balance", description="Alias for !bal", usage="!balance [user_id]")
+    async def balance(self, interaction: Dict[str, Any], user_id: Optional[str] = None):
+        await self.bal(interaction, user_id)
 
-        embed = EmbedFactory.create(
-            title="🏪 Server Shop",
-            description=description,
-            color=EmbedColor.ECONOMY
-        )
+    # ── give (Admin) ───────────────────────────────────────────────────────────
 
-        await interaction.response.send_message(embed=embed)
+    @app_command(name="give", description="Give currency to a user (Admin)",
+                 usage="!give <user_id> <amount>")
+    async def give(self, interaction: Dict[str, Any], user_id: str, amount: int):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        admin_id   = interaction["user_id"]
+        target     = UserConverter.parse_user_id(user_id) or user_id
 
-    @app_commands.command(name="addbalance", description="Add balance to user (Admin)")
-    @app_commands.describe(
-        user="User to add balance to",
-        amount="Amount to add"
-    )
-    @is_admin()
-    async def add_balance_admin(
-        self,
-        interaction: discord.Interaction,
-        user: discord.Member,
-        amount: int
-    ):
-        """Add balance to user (ADMIN ONLY)"""
-        await self.db.add_balance(user.id, interaction.guild.id, amount)
+        if not await self._is_admin(server_id, admin_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                          "Only **Admins** can give currency.", EmbedColor.ERROR)
+        if amount <= 0:
+            return await self.send_embed(channel_id, "Invalid Amount",
+                                          "Amount must be positive.", EmbedColor.ERROR)
+        try:
+            member  = await self._ensure_member(server_id, target)
+            new_bal = member.get("balance", 0) + amount
+            await on_balance_change_helper(server_id, target, amount, new_bal, "admin",
+                                            f"Given by <@{admin_id}>")
+            await self.send_embed(
+                channel_id, "🎁 Currency Given",
+                f"Gave <@{target}> **{self.currency_symbol} {amount:,}**.\nNew balance: {new_bal:,}",
+                EmbedColor.SUCCESS
+            )
+        except Exception as e:
+            logger.error(f"[give] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
 
-        embed = EmbedFactory.success(
-            "Balance Added",
-            f"Added **{self.currency_symbol} {amount:,}** to {user.mention}"
-        )
-        await interaction.response.send_message(embed=embed)
-        logger.info(f"{interaction.user} added {amount} to {user}")
+    # ── pay ────────────────────────────────────────────────────────────────────
+
+    @app_command(name="pay", description="Transfer currency to another user",
+                 usage="!pay <user_id> <amount>")
+    async def pay(self, interaction: Dict[str, Any], user_id: str, amount: int):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        sender_id  = interaction["user_id"]
+        target     = UserConverter.parse_user_id(user_id) or user_id
+
+        if target == sender_id:
+            return await self.send_embed(channel_id, "Invalid",
+                                          "You can't pay yourself.", EmbedColor.ERROR)
+        if amount <= 0:
+            return await self.send_embed(channel_id, "Invalid Amount",
+                                          "Amount must be positive.", EmbedColor.ERROR)
+        try:
+            sender = await self._ensure_member(server_id, sender_id)
+            if sender.get("balance", 0) < amount:
+                return await self.send_embed(channel_id, "Insufficient Funds",
+                                              f"You only have **{self.currency_symbol} {sender['balance']:,}**.",
+                                              EmbedColor.ERROR)
+
+            sender_bal = sender["balance"] - amount
+            recip = await self._ensure_member(server_id, target)
+            recip_bal  = recip.get("balance", 0) + amount
+
+            await on_balance_change_helper(server_id, sender_id, -amount, sender_bal, "transfer",
+                                            f"Paid to <@{target}>")
+            await on_balance_change_helper(server_id, target, amount, recip_bal, "transfer",
+                                            f"Received from <@{sender_id}>")
+
+            await self.send_embed(
+                channel_id, "💸 Transfer Complete",
+                f"<@{sender_id}> → <@{target}>: **{self.currency_symbol} {amount:,}**\n"
+                f"Your new balance: {self.currency_symbol} {sender_bal:,}",
+                EmbedColor.SUCCESS
+            )
+        except Exception as e:
+            logger.error(f"[pay] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
+
+    # ── leaderboard ────────────────────────────────────────────────────────────
+
+    @app_command(name="eco-lb", description="Economy leaderboard (top balances)",
+                 usage="!eco-lb [limit]")
+    async def eco_lb(self, interaction: Dict[str, Any], limit: int = 10):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        limit      = max(1, min(limit, 25))
+
+        try:
+            sb  = await supa.get_client()
+            res = await sb.rpc("get_economy_leaderboard",
+                                {"p_server_id": server_id, "p_limit": limit}).execute()
+            rows = (res.data if res else None) or []
+            lines = []
+            medals = ["🥇", "🥈", "🥉"]
+            for i, r in enumerate(rows):
+                icon = medals[i] if i < 3 else f"**{i+1}.**"
+                lines.append(f"{icon} <@{r['user_id']}> — {self.currency_symbol} {r['balance']:,}")
+
+            embed = EmbedFactory.create(
+                title=f"{self.currency_symbol} Economy Leaderboard",
+                description="\n".join(lines) or "No data yet.",
+                color=EmbedColor.ECONOMY
+            )
+            await self.send_message(channel_id, embed=embed)
+        except Exception as e:
+            logger.error(f"[eco-lb] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
+
+    # leaderboard alias kept for legacy
+    @app_command(name="leaderboard", description="Economy leaderboard", usage="!leaderboard")
+    async def leaderboard(self, interaction: Dict[str, Any]):
+        await self.eco_lb(interaction)
 
 
-async def setup(bot: commands.Bot):
-    """Setup function for cog loading"""
-    await bot.add_cog(Economy(bot, bot.db, bot.config))
+# module-level helper to avoid circular imports when leveling also updates balance
+async def on_balance_change_helper(server_id, user_id, amount, new_bal, tx_type, desc=""):
+    await supa.on_balance_change(server_id, user_id, amount, new_bal, tx_type, desc)
+
+
+async def setup(adapter, db, config):
+    return Economy(adapter, db, config)

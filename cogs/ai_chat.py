@@ -1,251 +1,154 @@
 """
-AI Chat Cog for Logiq
-AI-powered chatbot and content moderation
+AI Chat Cog for Logiq (Stoat-only)
+AI-powered chatbot — supports OpenAI and Anthropic providers.
 """
 
-import discord
-from discord import app_commands
-from discord.ext import commands
-from typing import Optional, Dict, List
 import logging
+from typing import Dict, List, Optional, Any
 import aiohttp
+import os
 
+from adapters.cog_base import AdaptedCog, app_command
 from utils.embeds import EmbedFactory, EmbedColor
-from database.db_manager import DatabaseManager
+from utils.compliance import contains_pii, redact_pii
 
 logger = logging.getLogger(__name__)
 
 
-class AIChat(commands.Cog):
-    """AI chat and moderation cog"""
+class AIChat(AdaptedCog):
+    """AI chat cog (Stoat-only)"""
 
-    def __init__(self, bot: commands.Bot, db: DatabaseManager, config: dict):
-        self.bot = bot
-        self.db = db
-        self.config = config
+    def __init__(self, adapter, db, config: dict):
+        super().__init__(adapter, db, config)
         self.module_config = config.get('modules', {}).get('ai_chat', {})
-        self.api_key = config.get('api_keys', {}).get('openai', '')
         self.provider = self.module_config.get('provider', 'openai')
-        self.model = self.module_config.get('model', 'gpt-4')
-        self.conversation_history: Dict[int, List[Dict]] = {}
+        self.model_openai     = self.module_config.get('model_openai',     'gpt-3.5-turbo')
+        self.model_anthropic  = self.module_config.get('model_anthropic',  'claude-haiku-4-5-20251001')
+        self.conversation_history: Dict[str, List[Dict]] = {}
+        self.max_history = 10
+
+    # ── OpenAI ────────────────────────────────────────────────────────────────
 
     async def call_openai(self, messages: List[Dict], max_tokens: int = 500) -> Optional[str]:
-        """Call OpenAI API"""
-        if not self.api_key:
-            return "OpenAI API key not configured"
-
-        url = "https://api.openai.com/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
-        data = {
-            "model": self.model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": self.module_config.get('temperature', 0.7)
-        }
+        api_key = os.getenv('OPENAI_API_KEY')
+        if not api_key:
+            return "OpenAI not configured — set OPENAI_API_KEY in .env"
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=headers, json=data) as response:
-                    if response.status == 200:
-                        result = await response.json()
+                async with session.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type":  "application/json",
+                    },
+                    json={
+                        "model":       self.model_openai,
+                        "messages":    messages,
+                        "max_tokens":  max_tokens,
+                        "temperature": 0.7,
+                    },
+                ) as resp:
+                    if resp.status == 200:
+                        result = await resp.json()
                         return result['choices'][0]['message']['content']
-                    else:
-                        error_text = await response.text()
-                        logger.error(f"OpenAI API error: {error_text}")
-                        return "Error calling AI service"
+                    logger.warning(f"[openai] {resp.status}: {await resp.text()}")
+                    return None
         except Exception as e:
-            logger.error(f"Error calling OpenAI: {e}", exc_info=True)
-            return "Error calling AI service"
+            logger.error(f"[openai] call error: {e}")
+            return None
 
-    async def moderate_content(self, text: str) -> Dict:
-        """Moderate content using OpenAI moderation API"""
-        if not self.api_key:
-            return {"flagged": False}
+    # ── Anthropic ─────────────────────────────────────────────────────────────
 
-        url = "https://api.openai.com/v1/moderations"
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
-        data = {"input": text}
+    async def call_anthropic(self, messages: List[Dict], max_tokens: int = 500) -> Optional[str]:
+        api_key = os.getenv('ANTHROPIC_API_KEY')
+        if not api_key:
+            return "Anthropic not configured — set ANTHROPIC_API_KEY in .env"
+
+        # Anthropic uses a separate system field; extract it from messages if present
+        system = "You are Logiq, a helpful AI assistant for Stoat communities."
+        user_messages = [m for m in messages if m["role"] != "system"]
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=headers, json=data) as response:
-                    if response.status == 200:
-                        result = await response.json()
-                        return result['results'][0]
-                    return {"flagged": False}
+                async with session.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={
+                        "x-api-key":         api_key,
+                        "anthropic-version": "2023-06-01",
+                        "Content-Type":      "application/json",
+                    },
+                    json={
+                        "model":      self.model_anthropic,
+                        "max_tokens": max_tokens,
+                        "system":     system,
+                        "messages":   user_messages,
+                    },
+                ) as resp:
+                    if resp.status == 200:
+                        result = await resp.json()
+                        return result['content'][0]['text']
+                    logger.warning(f"[anthropic] {resp.status}: {await resp.text()}")
+                    return None
         except Exception as e:
-            logger.error(f"Error moderating content: {e}", exc_info=True)
-            return {"flagged": False}
+            logger.error(f"[anthropic] call error: {e}")
+            return None
 
-    @app_commands.command(name="ask", description="Ask AI a question")
-    @app_commands.describe(question="Your question for the AI")
-    async def ask(self, interaction: discord.Interaction, question: str):
-        """Ask AI a question"""
-        if not self.module_config.get('enabled', True):
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Module Disabled", "AI chat is currently disabled"),
-                ephemeral=True
-            )
-            return
+    # ── Commands ──────────────────────────────────────────────────────────────
 
-        await interaction.response.defer()
-
-        # Get or create conversation history
-        user_id = interaction.user.id
-        if user_id not in self.conversation_history:
-            self.conversation_history[user_id] = []
-
-        # Add user message
-        self.conversation_history[user_id].append({
-            "role": "user",
-            "content": question
-        })
-
-        # Limit history
-        max_history = 10
-        if len(self.conversation_history[user_id]) > max_history:
-            self.conversation_history[user_id] = self.conversation_history[user_id][-max_history:]
-
-        # Add system message
-        messages = [
-            {
-                "role": "system",
-                "content": "You are Logiq, a helpful AI assistant for Discord communities. "
-                          "Be concise, friendly, and helpful."
-            }
-        ] + self.conversation_history[user_id]
-
-        # Get AI response
-        response = await self.call_openai(messages, max_tokens=500)
-
-        if response:
-            # Add to history
-            self.conversation_history[user_id].append({
-                "role": "assistant",
-                "content": response
-            })
-
-            embed = EmbedFactory.ai_response(response, self.model)
-            await interaction.followup.send(embed=embed)
-        else:
-            await interaction.followup.send(
-                embed=EmbedFactory.error("Error", "Failed to get AI response"),
-                ephemeral=True
-            )
-
-    @app_commands.command(name="clear-conversation", description="Clear your AI conversation history")
-    async def clear_conversation(self, interaction: discord.Interaction):
-        """Clear conversation history"""
-        user_id = interaction.user.id
-        if user_id in self.conversation_history:
-            self.conversation_history[user_id] = []
-
-        await interaction.response.send_message(
-            embed=EmbedFactory.success("Conversation Cleared", "Your AI conversation history has been reset"),
-            ephemeral=True
-        )
-
-    @app_commands.command(name="summarize", description="Summarize recent messages in channel")
-    @app_commands.describe(count="Number of messages to summarize (max 100)")
-    async def summarize(self, interaction: discord.Interaction, count: int = 50):
-        """Summarize recent messages"""
-        if not self.module_config.get('enabled', True):
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Module Disabled", "AI chat is currently disabled"),
-                ephemeral=True
-            )
-            return
-
-        if count < 1 or count > 100:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Count", "Count must be between 1 and 100"),
-                ephemeral=True
-            )
-            return
-
-        await interaction.response.defer()
+    @app_command(name="ask", description="Ask AI a question")
+    async def ask(self, interaction: Dict[str, Any], question: str):
+        channel_id = interaction.get("channel_id")
+        user_id    = interaction.get("user_id")
 
         try:
-            # Fetch messages
-            messages = []
-            async for message in interaction.channel.history(limit=count):
-                if not message.author.bot and message.content:
-                    messages.append(f"{message.author.name}: {message.content}")
-
-            if not messages:
-                await interaction.followup.send(
-                    embed=EmbedFactory.info("No Messages", "No messages to summarize"),
-                    ephemeral=True
+            if contains_pii(question):
+                await self.send_embed(
+                    channel_id,
+                    "⚠️ Privacy Notice",
+                    "Your message appears to contain personal information (email, phone, etc.). "
+                    "Please don't share PII with the bot. Message not processed.",
+                    color=EmbedColor.WARNING
                 )
                 return
 
-            # Reverse to chronological order
-            messages.reverse()
-            conversation_text = "\n".join(messages)
+            if user_id not in self.conversation_history:
+                self.conversation_history[user_id] = []
 
-            # Ask AI to summarize
-            prompt = f"Summarize this Discord conversation concisely:\n\n{conversation_text}"
-            response = await self.call_openai([
-                {"role": "system", "content": "You are a helpful assistant that summarizes conversations."},
-                {"role": "user", "content": prompt}
-            ], max_tokens=300)
+            self.conversation_history[user_id].append({"role": "user", "content": question})
+            self.conversation_history[user_id] = self.conversation_history[user_id][-self.max_history:]
+
+            messages = [
+                {"role": "system", "content": "You are Logiq, a helpful AI assistant for Stoat communities."}
+            ] + self.conversation_history[user_id]
+
+            if self.provider == "anthropic":
+                response = await self.call_anthropic(messages, max_tokens=500)
+            else:
+                response = await self.call_openai(messages, max_tokens=500)
 
             if response:
-                embed = EmbedFactory.create(
-                    title="📝 Conversation Summary",
-                    description=response,
-                    color=EmbedColor.AI
-                )
-                embed.set_footer(text=f"Summarized {len(messages)} messages")
-                await interaction.followup.send(embed=embed)
+                self.conversation_history[user_id].append({"role": "assistant", "content": response})
+                await self.send_message(channel_id, embed={
+                    "title":       "🤖 AI Assistant",
+                    "description": response[:2000],
+                    "color":       EmbedColor.INFO,
+                })
             else:
-                await interaction.followup.send(
-                    embed=EmbedFactory.error("Error", "Failed to generate summary"),
-                    ephemeral=True
-                )
+                await self.send_embed(channel_id, "Error", "Could not get AI response", color=EmbedColor.ERROR)
 
         except Exception as e:
-            logger.error(f"Error summarizing messages: {e}", exc_info=True)
-            await interaction.followup.send(
-                embed=EmbedFactory.error("Error", "An error occurred while summarizing"),
-                ephemeral=True
-            )
+            logger.error(f"[ask] {e}")
+            await self.send_embed(channel_id, "Error", str(e), color=EmbedColor.ERROR)
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        """Check messages for toxicity"""
-        if not self.module_config.get('enabled', True):
-            return
+    @app_command(name="clear-conversation", description="Clear AI conversation history")
+    async def clear_conversation(self, interaction: Dict[str, Any]):
+        channel_id = interaction.get("channel_id")
+        user_id    = interaction.get("user_id")
 
-        if message.author.bot or not message.guild:
-            return
-
-        # Check if auto-moderation is enabled
-        module_config = self.config.get('modules', {}).get('moderation', {})
-        if not module_config.get('auto_mod', {}).get('toxicity_filter', False):
-            return
-
-        # Moderate content
-        moderation_result = await self.moderate_content(message.content)
-
-        if moderation_result.get('flagged', False):
-            try:
-                await message.delete()
-                await message.channel.send(
-                    f"{message.author.mention} Your message was removed for violating community guidelines.",
-                    delete_after=10
-                )
-                logger.info(f"Auto-moderated message from {message.author} in {message.guild}")
-            except discord.Forbidden:
-                pass
+        self.conversation_history.pop(user_id, None)
+        await self.send_embed(channel_id, "✅ Cleared", "Conversation history cleared", color=EmbedColor.SUCCESS)
 
 
-async def setup(bot: commands.Bot):
-    """Setup function for cog loading"""
-    await bot.add_cog(AIChat(bot, bot.db, bot.config))
+async def setup(adapter, db, config):
+    return AIChat(adapter, db, config)

@@ -1,598 +1,496 @@
 """
-Moderation Cog for Logiq
-Comprehensive moderation tools with AI-powered auto-moderation
+Moderation Cog — StoatMod
+AutoMod-style moderation commands for Stoat.chat.
+
+All commands require Moderator or Admin role unless noted.
+Usage syntax matches AutoMod conventions:
+  !ban <user_id> [duration] [reason]
+  !kick <user_id> [reason]
+  !warn <user_id> [reason]
+  !unban <user_id> [reason]
+  !timeout <user_id> <duration> [reason]
+  !mute <user_id> [duration] [reason]
+  !unmute <user_id>
+  !nick <user_id> <nickname>
+  !purge <amount> [user_id]
+  !infractions <user_id>
+  !case <case_number>
+  !reason <case_number> <reason>
+  !history <user_id>
+
+Aliases:
+  !ban   → !eject
+  !kick  → !boot
+  !warn  → !strike
 """
 
-import discord
-from discord import app_commands
-from discord.ext import commands
-from datetime import datetime, timedelta
-from typing import Optional
 import logging
-import asyncio
+import os
+from datetime import datetime, timezone
+from typing import Dict, Any, Optional
 
+from adapters.cog_base import AdaptedCog, app_command
 from utils.embeds import EmbedFactory, EmbedColor
-from utils.permissions import is_moderator, PermissionChecker
-from utils.converters import TimeConverter
-from database.db_manager import DatabaseManager
-from database.models import Warning
+from utils.converters import TimeConverter, UserConverter
+import database.supabase as supa
 
 logger = logging.getLogger(__name__)
 
 
-class Moderation(commands.Cog):
-    """Moderation system cog"""
+class Moderation(AdaptedCog):
+    """Moderation commands — Stoat-only, AutoMod-compatible"""
 
-    def __init__(self, bot: commands.Bot, db: DatabaseManager, config: dict):
-        self.bot = bot
-        self.db = db
-        self.config = config
-        self.module_config = config.get('modules', {}).get('moderation', {})
-        self.spam_tracker = {}  # Track spam
-        self.toxicity_filter_enabled = self.module_config.get('auto_mod', {}).get('toxicity_filter', True)
+    def __init__(self, adapter, db, config: dict):
+        super().__init__(adapter, db, config)
+        self.module_config = config.get("modules", {}).get("moderation", {})
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        """Auto-moderation on messages"""
-        if not self.module_config.get('enabled', True):
-            return
+    # ── permission helpers ─────────────────────────────────────────────────────
 
-        if message.author.bot or not message.guild:
-            return
+    async def _is_mod(self, server_id: str, user_id: str) -> bool:
+        owner_id = os.getenv("BOT_OWNER_ID")
+        if owner_id and user_id == owner_id:
+            return True
+        try:
+            sb = await supa.get_client()
+            res = await (sb.table("server_members")
+                          .select("is_mod,is_admin,is_owner")
+                          .eq("server_id", server_id)
+                          .eq("user_id", user_id)
+                          .maybe_single()
+                          .execute())
+            if res and res.data:
+                return any([res.data.get("is_mod"), res.data.get("is_admin"), res.data.get("is_owner")])
+        except Exception as e:
+            logger.error(f"Mod check error: {e}")
+        return False
 
-        # Check spam
-        if self.module_config.get('auto_mod', {}).get('spam_detection', True):
-            await self._check_spam(message)
+    # ── ban ────────────────────────────────────────────────────────────────────
 
-        # Check excessive mentions
-        max_mentions = self.module_config.get('auto_mod', {}).get('max_mentions', 5)
-        if len(message.mentions) > max_mentions:
-            await message.delete()
-            await message.channel.send(
-                f"{message.author.mention} Please don't spam mentions!",
-                delete_after=5
-            )
-            return
-
-    async def _check_spam(self, message: discord.Message):
-        """Check for spam messages"""
-        user_id = message.author.id
-        current_time = datetime.utcnow().timestamp()
-
-        if user_id not in self.spam_tracker:
-            self.spam_tracker[user_id] = []
-
-        # Add message timestamp
-        self.spam_tracker[user_id].append(current_time)
-
-        # Remove old timestamps (older than 5 seconds)
-        self.spam_tracker[user_id] = [
-            ts for ts in self.spam_tracker[user_id]
-            if current_time - ts < 5
-        ]
-
-        # Check if spam threshold exceeded
-        if len(self.spam_tracker[user_id]) > 5:
-            try:
-                await message.author.timeout(timedelta(minutes=5), reason="Spam detected")
-                await message.channel.send(
-                    f"{message.author.mention} has been timed out for 5 minutes due to spam.",
-                    delete_after=10
-                )
-                self.spam_tracker[user_id] = []
-                logger.info(f"Auto-muted {message.author} for spam")
-            except discord.Forbidden:
-                pass
-
-    @app_commands.command(name="warn", description="Warn a user")
-    @app_commands.describe(
-        user="User to warn",
-        reason="Reason for warning"
+    @app_command(
+        name="ban",
+        description="Ban a user from the server",
+        usage="!ban <user_id> [duration] [reason]  e.g. !ban 01KHXXX 7d Harassment"
     )
-    @is_moderator()
-    async def warn(
-        self,
-        interaction: discord.Interaction,
-        user: discord.Member,
-        reason: str
-    ):
-        """Warn a user"""
-        can_moderate, error = PermissionChecker.can_moderate(interaction.user, user)
-        if not can_moderate:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Cannot Warn", error),
-                ephemeral=True
-            )
-            return
+    async def ban(self, interaction: Dict[str, Any],
+                  user_id: str, duration: str = "", reason: str = "No reason provided"):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
 
-        # Create warning
-        warning = Warning(
-            moderator_id=interaction.user.id,
-            reason=reason
+        # resolve mentions like <@01KH...>
+        user_id = UserConverter.parse_user_id(user_id) or user_id
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
+
+        # parse optional duration
+        secs = TimeConverter.parse(duration) if duration else None
+        full_reason = f"{reason} (duration: {duration})" if secs else reason
+
+        await supa.on_member_ban(server_id, user_id, mod_id, full_reason)
+
+        embed = EmbedFactory.moderation_action("Banned", user_id, user_id, mod_id, mod_id, full_reason)
+        if secs:
+            embed.setdefault("fields", []).append(
+                {"name": "Duration", "value": duration, "inline": True}
+            )
+        await self.send_message(channel_id, embed=embed)
+        logger.info(f"[ban] {user_id} by {mod_id} in {server_id}")
+
+    # alias
+    @app_command(name="eject", description="Alias for !ban",
+                 usage="!eject <user_id> [duration] [reason]")
+    async def eject(self, interaction: Dict[str, Any],
+                    user_id: str, duration: str = "", reason: str = "No reason provided"):
+        await self.ban(interaction, user_id, duration, reason)
+
+    # ── unban ──────────────────────────────────────────────────────────────────
+
+    @app_command(name="unban", description="Unban a user",
+                 usage="!unban <user_id> [reason]")
+    async def unban(self, interaction: Dict[str, Any],
+                    user_id: str, reason: str = "Ban lifted"):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+        user_id    = UserConverter.parse_user_id(user_id) or user_id
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
+
+        await supa.on_member_unban(server_id, user_id, mod_id, reason)
+        await self.send_embed(channel_id, "✅ Unbanned",
+                               f"<@{user_id}> has been unbanned.\n**Reason:** {reason}",
+                               EmbedColor.SUCCESS)
+
+    # ── kick ───────────────────────────────────────────────────────────────────
+
+    @app_command(name="kick", description="Kick a user from the server",
+                 usage="!kick <user_id> [reason]")
+    async def kick(self, interaction: Dict[str, Any],
+                   user_id: str, reason: str = "No reason provided"):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+        user_id    = UserConverter.parse_user_id(user_id) or user_id
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
+
+        await supa.on_member_leave(server_id, user_id)
+        await supa.on_mod_action(server_id, user_id, mod_id, "kick", reason)
+        embed = EmbedFactory.moderation_action("Kicked", user_id, user_id, mod_id, mod_id, reason)
+        await self.send_message(channel_id, embed=embed)
+        logger.info(f"[kick] {user_id} by {mod_id} in {server_id}")
+
+    @app_command(name="boot", description="Alias for !kick",
+                 usage="!boot <user_id> [reason]")
+    async def boot(self, interaction: Dict[str, Any],
+                   user_id: str, reason: str = "No reason provided"):
+        await self.kick(interaction, user_id, reason)
+
+    # ── warn ───────────────────────────────────────────────────────────────────
+
+    @app_command(name="warn", description="Warn a user",
+                 usage="!warn <user_id> [reason]")
+    async def warn(self, interaction: Dict[str, Any],
+                   user_id: str, reason: str = "No reason provided"):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+        user_id    = UserConverter.parse_user_id(user_id) or user_id
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
+
+        row = await supa.on_warning_add(server_id, user_id, mod_id, reason)
+        # get current active warning count
+        try:
+            sb = await supa.get_client()
+            count_res = await sb.rpc("get_warning_count",
+                                     {"p_server_id": server_id, "p_user_id": user_id}).execute()
+            warn_count = count_res.data or 1
+        except Exception:
+            warn_count = "?"
+
+        await self.send_embed(
+            channel_id, "⚠️ Warning Issued",
+            f"<@{user_id}> has been warned (total active warnings: **{warn_count}**).\n**Reason:** {reason}",
+            EmbedColor.WARNING
         )
 
-        # Get or create user
-        user_data = await self.db.get_user(user.id, interaction.guild.id)
-        if not user_data:
-            user_data = await self.db.create_user(user.id, interaction.guild.id)
+    @app_command(name="strike", description="Alias for !warn",
+                 usage="!strike <user_id> [reason]")
+    async def strike(self, interaction: Dict[str, Any],
+                     user_id: str, reason: str = "No reason provided"):
+        await self.warn(interaction, user_id, reason)
 
-        # Add warning
-        await self.db.add_warning(user.id, interaction.guild.id, warning.to_dict())
+    # ── timeout ────────────────────────────────────────────────────────────────
 
-        # Get total warnings
-        warnings = await self.db.get_warnings(user.id, interaction.guild.id)
+    @app_command(name="timeout", description="Timeout a user (mute for a duration)",
+                 usage="!timeout <user_id> <duration> [reason]  e.g. !timeout 01KHXXX 10m Spamming")
+    async def timeout(self, interaction: Dict[str, Any],
+                      user_id: str, duration: str = "10m",
+                      reason: str = "No reason provided"):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+        user_id    = UserConverter.parse_user_id(user_id) or user_id
 
-        embed = EmbedFactory.moderation_action("Warning", user, interaction.user, reason)
-        embed.add_field(name="Total Warnings", value=str(len(warnings)), inline=False)
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
 
-        await interaction.response.send_message(embed=embed)
+        secs = TimeConverter.parse(duration)
+        if not secs:
+            return await self.send_embed(channel_id, "Invalid Duration",
+                                         "Use format: `30s`, `5m`, `1h`, `2d`", EmbedColor.ERROR)
 
-        # DM user
-        try:
-            dm_embed = EmbedFactory.warning(
-                "You have been warned",
-                f"**Server:** {interaction.guild.name}\n**Reason:** {reason}\n**Total Warnings:** {len(warnings)}"
-            )
-            await user.send(embed=dm_embed)
-        except discord.Forbidden:
-            pass
-
-        # Log
-        await self._log_action(interaction.guild, embed)
-        logger.info(f"{interaction.user} warned {user} in {interaction.guild}")
-
-    @app_commands.command(name="warnings", description="View user warnings")
-    @app_commands.describe(user="User to check")
-    @is_moderator()
-    async def warnings(self, interaction: discord.Interaction, user: discord.Member):
-        """View user warnings"""
-        warnings = await self.db.get_warnings(user.id, interaction.guild.id)
-
-        if not warnings:
-            await interaction.response.send_message(
-                embed=EmbedFactory.info("No Warnings", f"{user.mention} has no warnings."),
-                ephemeral=True
-            )
-            return
-
-        description = ""
-        for i, warning in enumerate(warnings, 1):
-            moderator = interaction.guild.get_member(warning['moderator_id'])
-            mod_name = moderator.mention if moderator else f"<@{warning['moderator_id']}>"
-            timestamp = datetime.fromtimestamp(warning['timestamp']).strftime("%Y-%m-%d %H:%M")
-            description += f"**{i}.** {warning['reason']}\n   *By {mod_name} on {timestamp}*\n\n"
-
-        embed = EmbedFactory.create(
-            title=f"⚠️ Warnings for {user.display_name}",
-            description=description,
-            color=EmbedColor.WARNING,
-            thumbnail=user.display_avatar.url
+        await supa.on_mod_action(server_id, user_id, mod_id, "timeout", reason, duration_secs=secs)
+        await self.send_embed(
+            channel_id, "🔇 Timeout Applied",
+            f"<@{user_id}> timed out for **{duration}**.\n**Reason:** {reason}",
+            EmbedColor.WARNING
         )
-        embed.set_footer(text=f"Total warnings: {len(warnings)}")
 
-        await interaction.response.send_message(embed=embed)
+    # ── mute / unmute ──────────────────────────────────────────────────────────
 
-    @app_commands.command(name="timeout", description="Timeout a user")
-    @app_commands.describe(
-        user="User to timeout",
-        duration="Duration (e.g., 1h, 30m, 1d)",
-        reason="Reason for timeout"
-    )
-    @is_moderator()
-    async def timeout(
-        self,
-        interaction: discord.Interaction,
-        user: discord.Member,
-        duration: str,
-        reason: str = "No reason provided"
-    ):
-        """Timeout a user"""
-        can_moderate, error = PermissionChecker.can_moderate(interaction.user, user)
-        if not can_moderate:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Cannot Timeout", error),
-                ephemeral=True
-            )
-            return
+    @app_command(name="mute", description="Mute a user",
+                 usage="!mute <user_id> [duration] [reason]  e.g. !mute 01KHXXX 1h Arguing")
+    async def mute(self, interaction: Dict[str, Any],
+                   user_id: str, duration: str = "", reason: str = "No reason provided"):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+        user_id    = UserConverter.parse_user_id(user_id) or user_id
 
-        seconds = TimeConverter.parse(duration)
-        if not seconds or seconds > 2419200:  # Max 28 days
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Duration", "Duration must be valid and less than 28 days"),
-                ephemeral=True
-            )
-            return
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
 
+        secs = TimeConverter.parse(duration) if duration else None
+        await supa.on_mod_action(server_id, user_id, mod_id, "mute", reason,
+                                  duration_secs=secs)
+        sb = await supa.get_client()
+        await (sb.table("server_members")
+                 .update({"is_muted": True})
+                 .eq("server_id", server_id)
+                 .eq("user_id", user_id)
+                 .execute())
+
+        dur_str = f" for **{duration}**" if duration else " indefinitely"
+        await self.send_embed(
+            channel_id, "🔇 User Muted",
+            f"<@{user_id}> has been muted{dur_str}.\n**Reason:** {reason}",
+            EmbedColor.WARNING
+        )
+
+    @app_command(name="unmute", description="Unmute a user",
+                 usage="!unmute <user_id>")
+    async def unmute(self, interaction: Dict[str, Any], user_id: str):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+        user_id    = UserConverter.parse_user_id(user_id) or user_id
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
+
+        sb = await supa.get_client()
+        await (sb.table("server_members")
+                 .update({"is_muted": False})
+                 .eq("server_id", server_id)
+                 .eq("user_id", user_id)
+                 .execute())
+        await supa.on_mod_action(server_id, user_id, mod_id, "unmute", "Unmuted")
+        await self.send_embed(channel_id, "🔊 Unmuted",
+                               f"<@{user_id}> has been unmuted.", EmbedColor.SUCCESS)
+
+    # ── nick ───────────────────────────────────────────────────────────────────
+
+    @app_command(name="nick", description="Change a user's nickname",
+                 usage="!nick <user_id> <new_nickname>  — use 'reset' to clear")
+    async def nick(self, interaction: Dict[str, Any],
+                   user_id: str, nickname: str):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+        user_id    = UserConverter.parse_user_id(user_id) or user_id
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
+
+        new_nick = None if nickname.lower() == "reset" else nickname
+
+        ok = await self.adapter.set_member_nickname(server_id, user_id, new_nick)
+        if not ok:
+            return await self.send_embed(channel_id, "Failed",
+                                         "Could not change the nickname — the platform API rejected the request.",
+                                         EmbedColor.ERROR)
+
+        sb = await supa.get_client()
+        await (sb.table("server_members")
+                 .update({"display_name": new_nick})
+                 .eq("server_id", server_id)
+                 .eq("user_id", user_id)
+                 .execute())
+        await supa.on_audit_log(server_id, mod_id, "nick_change",
+                                 "user", user_id, new_value={"display_name": new_nick})
+
+        msg = f"Nickname reset for <@{user_id}>." if not new_nick else \
+              f"Nickname for <@{user_id}> set to **{new_nick}**."
+        await self.send_embed(channel_id, "✏️ Nickname Changed", msg, EmbedColor.SUCCESS)
+
+    # ── purge ──────────────────────────────────────────────────────────────────
+
+    @app_command(name="purge", description="Delete recent messages in this channel",
+                 usage="!purge <amount 1-100> [user_id]  — filters by user if provided")
+    async def purge(self, interaction: Dict[str, Any],
+                    amount: int, user_id: Optional[str] = None):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
+
+        if not 1 <= amount <= 100:
+            return await self.send_embed(channel_id, "Invalid Amount",
+                                         "Amount must be between **1** and **100**.", EmbedColor.ERROR)
+
+        # Fetch recent messages then bulk-delete via Stoat API
         try:
-            await user.timeout(timedelta(seconds=seconds), reason=reason)
-            embed = EmbedFactory.moderation_action("Timeout", user, interaction.user, reason)
-            embed.add_field(name="Duration", value=TimeConverter.format_seconds(seconds), inline=False)
-            await interaction.response.send_message(embed=embed)
+            messages = await self.adapter.fetch_messages(channel_id, limit=amount + 1)
+            to_delete = []
+            for msg in messages:
+                msg_id   = msg.get("_id") or msg.get("id")
+                msg_auth = msg.get("author", "")
+                if user_id and msg_auth != user_id:
+                    continue
+                to_delete.append(msg_id)
+                if len(to_delete) >= amount:
+                    break
 
-            # DM user
-            try:
-                dm_embed = EmbedFactory.warning(
-                    "You have been timed out",
-                    f"**Server:** {interaction.guild.name}\n**Duration:** {TimeConverter.format_seconds(seconds)}\n**Reason:** {reason}"
-                )
-                await user.send(embed=dm_embed)
-            except discord.Forbidden:
-                pass
-
-            # Log
-            await self._log_action(interaction.guild, embed)
-            logger.info(f"{interaction.user} timed out {user} for {duration} in {interaction.guild}")
-
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", "I don't have permission to timeout this user"),
-                ephemeral=True
-            )
-
-    @app_commands.command(name="kick", description="Kick a user")
-    @app_commands.describe(
-        user="User to kick",
-        reason="Reason for kick"
-    )
-    @is_moderator()
-    async def kick(
-        self,
-        interaction: discord.Interaction,
-        user: discord.Member,
-        reason: str = "No reason provided"
-    ):
-        """Kick a user"""
-        can_moderate, error = PermissionChecker.can_moderate(interaction.user, user)
-        if not can_moderate:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Cannot Kick", error),
-                ephemeral=True
-            )
-            return
-
-        try:
-            # DM user before kicking
-            try:
-                dm_embed = EmbedFactory.warning(
-                    "You have been kicked",
-                    f"**Server:** {interaction.guild.name}\n**Reason:** {reason}"
-                )
-                await user.send(embed=dm_embed)
-            except discord.Forbidden:
-                pass
-
-            await user.kick(reason=reason)
-            embed = EmbedFactory.moderation_action("Kick", user, interaction.user, reason)
-            await interaction.response.send_message(embed=embed)
-
-            # Log
-            await self._log_action(interaction.guild, embed)
-            logger.info(f"{interaction.user} kicked {user} from {interaction.guild}")
-
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", "I don't have permission to kick this user"),
-                ephemeral=True
-            )
-
-    @app_commands.command(name="ban", description="Ban a user")
-    @app_commands.describe(
-        user="User to ban",
-        reason="Reason for ban",
-        delete_messages="Delete messages from last N days (0-7)"
-    )
-    @is_moderator()
-    async def ban(
-        self,
-        interaction: discord.Interaction,
-        user: discord.Member,
-        reason: str = "No reason provided",
-        delete_messages: int = 0
-    ):
-        """Ban a user"""
-        can_moderate, error = PermissionChecker.can_moderate(interaction.user, user)
-        if not can_moderate:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Cannot Ban", error),
-                ephemeral=True
-            )
-            return
-
-        if delete_messages < 0 or delete_messages > 7:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Parameter", "delete_messages must be between 0-7"),
-                ephemeral=True
-            )
-            return
-
-        try:
-            # DM user before banning
-            try:
-                dm_embed = EmbedFactory.error(
-                    "You have been banned",
-                    f"**Server:** {interaction.guild.name}\n**Reason:** {reason}"
-                )
-                await user.send(embed=dm_embed)
-            except discord.Forbidden:
-                pass
-
-            await user.ban(reason=reason, delete_message_days=delete_messages)
-            embed = EmbedFactory.moderation_action("Ban", user, interaction.user, reason)
-            await interaction.response.send_message(embed=embed)
-
-            # Log
-            await self._log_action(interaction.guild, embed)
-            logger.info(f"{interaction.user} banned {user} from {interaction.guild}")
-
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", "I don't have permission to ban this user"),
-                ephemeral=True
-            )
-
-    @app_commands.command(name="unban", description="Unban a user")
-    @app_commands.describe(user_id="ID of user to unban")
-    @is_moderator()
-    async def unban(
-        self,
-        interaction: discord.Interaction,
-        user_id: str
-    ):
-        """Unban a user"""
-        try:
-            user_id_int = int(user_id)
-            user = await self.bot.fetch_user(user_id_int)
-            await interaction.guild.unban(user)
-
-            embed = EmbedFactory.success(
-                "User Unbanned",
-                f"{user.mention} ({user.id}) has been unbanned by {interaction.user.mention}"
-            )
-            await interaction.response.send_message(embed=embed)
-
-            # Log
-            await self._log_action(interaction.guild, embed)
-            logger.info(f"{interaction.user} unbanned {user} in {interaction.guild}")
-
-        except ValueError:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid ID", "Please provide a valid user ID"),
-                ephemeral=True
-            )
-        except discord.NotFound:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Not Found", "This user is not banned"),
-                ephemeral=True
-            )
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", "I don't have permission to unban users"),
-                ephemeral=True
-            )
-
-    @app_commands.command(name="clear", description="Clear messages in channel")
-    @app_commands.describe(
-        amount="Number of messages to delete (1-100)",
-        user="Only delete messages from this user (optional)"
-    )
-    @is_moderator()
-    async def clear(
-        self,
-        interaction: discord.Interaction,
-        amount: int,
-        user: Optional[discord.Member] = None
-    ):
-        """Clear messages from channel"""
-        if amount < 1 or amount > 100:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Amount", "Amount must be between 1 and 100"),
-                ephemeral=True
-            )
-            return
-
-        await interaction.response.defer(ephemeral=True)
-
-        try:
-            def check(m):
-                if user:
-                    return m.author.id == user.id
-                return True
-
-            deleted = await interaction.channel.purge(limit=amount, check=check)
-            
-            target_text = f" from {user.mention}" if user else ""
-            embed = EmbedFactory.success(
-                "Messages Cleared",
-                f"Deleted **{len(deleted)}** messages{target_text}"
-            )
-            await interaction.followup.send(embed=embed, ephemeral=True)
-
-            # Log action
-            log_embed = EmbedFactory.create(
-                title="🗑️ Messages Cleared",
-                description=f"**Channel:** {interaction.channel.mention}\n"
-                           f"**Moderator:** {interaction.user.mention}\n"
-                           f"**Amount:** {len(deleted)} messages{target_text}",
-                color=EmbedColor.WARNING
-            )
-            await self._log_action(interaction.guild, log_embed)
-            logger.info(f"{interaction.user} cleared {len(deleted)} messages in {interaction.channel}")
-
-        except discord.Forbidden:
-            await interaction.followup.send(
-                embed=EmbedFactory.error("Error", "I don't have permission to delete messages"),
-                ephemeral=True
-            )
-
-    @app_commands.command(name="slowmode", description="Set slowmode for channel")
-    @app_commands.describe(seconds="Slowmode delay in seconds (0 to disable)")
-    @is_moderator()
-    async def slowmode(self, interaction: discord.Interaction, seconds: int):
-        """Set slowmode for channel"""
-        if seconds < 0 or seconds > 21600:  # Max 6 hours
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Duration", "Slowmode must be between 0 and 21600 seconds (6 hours)"),
-                ephemeral=True
-            )
-            return
-
-        try:
-            await interaction.channel.edit(slowmode_delay=seconds)
-            
-            if seconds == 0:
-                embed = EmbedFactory.success("Slowmode Disabled", "Slowmode has been disabled")
+            # Stoat bulk-delete endpoint
+            if to_delete:
+                headers = {"X-Bot-Token": self.adapter.token}
+                import aiohttp
+                async with aiohttp.ClientSession() as session:
+                    async with session.delete(
+                        f"{self.adapter.api_base}/channels/{channel_id}/messages/bulk",
+                        json={"ids": to_delete},
+                        headers=headers
+                    ) as resp:
+                        deleted = len(to_delete) if resp.status in (200, 204) else 0
             else:
-                embed = EmbedFactory.success(
-                    "Slowmode Enabled",
-                    f"Slowmode set to **{seconds}** seconds"
-                )
-            
-            await interaction.response.send_message(embed=embed)
+                deleted = 0
 
-            # Log action
-            log_embed = EmbedFactory.create(
-                title="⏱️ Slowmode Updated",
-                description=f"**Channel:** {interaction.channel.mention}\n"
-                           f"**Moderator:** {interaction.user.mention}\n"
-                           f"**Delay:** {seconds} seconds",
-                color=EmbedColor.INFO
-            )
-            await self._log_action(interaction.guild, log_embed)
-            logger.info(f"{interaction.user} set slowmode to {seconds}s in {interaction.channel}")
+            await supa.on_audit_log(server_id, mod_id, "purge", "channel", channel_id,
+                                     new_value={"deleted": deleted, "filter_user": user_id})
+            await self.send_embed(channel_id, "🗑️ Purge Complete",
+                                   f"Deleted **{deleted}** message(s).", EmbedColor.SUCCESS)
+        except Exception as e:
+            logger.error(f"[purge] error: {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
 
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", "I don't have permission to edit this channel"),
-                ephemeral=True
-            )
+    # ── infractions ────────────────────────────────────────────────────────────
 
-    @app_commands.command(name="lock", description="Lock a channel")
-    @app_commands.describe(channel="Channel to lock (optional, defaults to current)")
-    @is_moderator()
-    async def lock(self, interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None):
-        """Lock a channel"""
-        target_channel = channel or interaction.channel
+    @app_command(name="infractions", description="List infractions for a user",
+                 usage="!infractions <user_id>")
+    async def infractions(self, interaction: Dict[str, Any], user_id: str):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+        user_id    = UserConverter.parse_user_id(user_id) or user_id
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
 
         try:
-            await target_channel.set_permissions(
-                interaction.guild.default_role,
-                send_messages=False
-            )
-            
-            embed = EmbedFactory.success("🔒 Channel Locked", f"{target_channel.mention} has been locked")
-            await interaction.response.send_message(embed=embed)
+            sb = await supa.get_client()
+            res = await (sb.table("mod_actions")
+                           .select("case_number,action_type,reason,created_at,moderator_id")
+                           .eq("server_id", server_id)
+                           .eq("target_id", user_id)
+                           .order("case_number", desc=False)
+                           .limit(15)
+                           .execute())
+            rows = (res.data if res else None) or []
 
-            # Log action
-            log_embed = EmbedFactory.create(
-                title="🔒 Channel Locked",
-                description=f"**Channel:** {target_channel.mention}\n"
-                           f"**Moderator:** {interaction.user.mention}",
-                color=EmbedColor.WARNING
-            )
-            await self._log_action(interaction.guild, log_embed)
-            logger.info(f"{interaction.user} locked {target_channel}")
+            if not rows:
+                return await self.send_embed(channel_id, "📋 Infractions",
+                                              f"<@{user_id}> has no infractions.", EmbedColor.INFO)
 
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", "I don't have permission to edit this channel"),
-                ephemeral=True
-            )
-
-    @app_commands.command(name="unlock", description="Unlock a channel")
-    @app_commands.describe(channel="Channel to unlock (optional, defaults to current)")
-    @is_moderator()
-    async def unlock(self, interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None):
-        """Unlock a channel"""
-        target_channel = channel or interaction.channel
-
-        try:
-            await target_channel.set_permissions(
-                interaction.guild.default_role,
-                send_messages=None
-            )
-            
-            embed = EmbedFactory.success("🔓 Channel Unlocked", f"{target_channel.mention} has been unlocked")
-            await interaction.response.send_message(embed=embed)
-
-            # Log action
-            log_embed = EmbedFactory.create(
-                title="🔓 Channel Unlocked",
-                description=f"**Channel:** {target_channel.mention}\n"
-                           f"**Moderator:** {interaction.user.mention}",
-                color=EmbedColor.SUCCESS
-            )
-            await self._log_action(interaction.guild, log_embed)
-            logger.info(f"{interaction.user} unlocked {target_channel}")
-
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", "I don't have permission to edit this channel"),
-                ephemeral=True
-            )
-
-    @app_commands.command(name="nickname", description="Change a user's nickname")
-    @app_commands.describe(
-        user="User to change nickname",
-        nickname="New nickname (leave empty to reset)"
-    )
-    @is_moderator()
-    async def nickname(
-        self,
-        interaction: discord.Interaction,
-        user: discord.Member,
-        nickname: Optional[str] = None
-    ):
-        """Change user nickname"""
-        can_moderate, error = PermissionChecker.can_moderate(interaction.user, user)
-        if not can_moderate:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Cannot Change Nickname", error),
-                ephemeral=True
-            )
-            return
-
-        try:
-            old_nick = user.display_name
-            await user.edit(nick=nickname)
-            
-            if nickname:
-                embed = EmbedFactory.success(
-                    "Nickname Changed",
-                    f"Changed {user.mention}'s nickname from **{old_nick}** to **{nickname}**"
+            lines = []
+            for r in rows:
+                ts = r["created_at"][:10]
+                lines.append(
+                    f"**Case #{r['case_number']}** `{r['action_type'].upper()}` — "
+                    f"{r['reason'][:60]} *(by <@{r['moderator_id']}> on {ts})*"
                 )
-            else:
-                embed = EmbedFactory.success(
-                    "Nickname Reset",
-                    f"Reset {user.mention}'s nickname"
-                )
-            
-            await interaction.response.send_message(embed=embed)
-            logger.info(f"{interaction.user} changed {user}'s nickname to {nickname}")
 
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", "I don't have permission to change this user's nickname"),
-                ephemeral=True
+            await self.send_embed(
+                channel_id, f"📋 Infractions — <@{user_id}>",
+                "\n".join(lines), EmbedColor.WARNING
             )
+        except Exception as e:
+            logger.error(f"[infractions] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
 
-    async def _log_action(self, guild: discord.Guild, embed: discord.Embed):
-        """Log moderation action to log channel"""
-        guild_config = await self.db.get_guild(guild.id)
-        if not guild_config:
-            return
+    # ── history (alias for infractions) ───────────────────────────────────────
 
-        log_channel_id = guild_config.get('log_channel')
-        if not log_channel_id:
-            return
+    @app_command(name="history", description="View moderation history for a user",
+                 usage="!history <user_id>")
+    async def history(self, interaction: Dict[str, Any], user_id: str):
+        await self.infractions(interaction, user_id)
 
-        log_channel = guild.get_channel(log_channel_id)
-        if log_channel:
-            try:
-                await log_channel.send(embed=embed)
-            except discord.Forbidden:
-                logger.warning(f"Cannot send to log channel in {guild}")
+    # ── case ───────────────────────────────────────────────────────────────────
+
+    @app_command(name="case", description="View a specific mod case by number",
+                 usage="!case <case_number>")
+    async def case(self, interaction: Dict[str, Any], case_number: int):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
+        try:
+            sb = await supa.get_client()
+            res = await (sb.table("mod_actions")
+                           .select("*")
+                           .eq("server_id", server_id)
+                           .eq("case_number", case_number)
+                           .maybe_single()
+                           .execute())
+            if not res or not res.data:
+                return await self.send_embed(channel_id, "Not Found",
+                                              f"Case #{case_number} not found.", EmbedColor.ERROR)
+            r = (res.data if res else None)
+            fields = [
+                {"name": "Action",    "value": r["action_type"].upper(), "inline": True},
+                {"name": "Target",    "value": f"<@{r['target_id']}>",   "inline": True},
+                {"name": "Moderator", "value": f"<@{r['moderator_id']}>","inline": True},
+                {"name": "Reason",    "value": r["reason"],              "inline": False},
+                {"name": "Date",      "value": r["created_at"][:19],     "inline": True},
+            ]
+            if r.get("duration_secs"):
+                fields.append({"name": "Duration",
+                                "value": f"{r['duration_secs']}s", "inline": True})
+            embed = EmbedFactory.create(
+                title=f"📋 Case #{case_number}",
+                color=EmbedColor.INFO,
+                fields=fields
+            )
+            await self.send_message(channel_id, embed=embed)
+        except Exception as e:
+            logger.error(f"[case] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
+
+    # ── reason ─────────────────────────────────────────────────────────────────
+
+    @app_command(name="reason", description="Edit the reason on a mod case",
+                 usage="!reason <case_number> <new reason>")
+    async def reason(self, interaction: Dict[str, Any],
+                     case_number: int, new_reason: str):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        mod_id     = interaction["user_id"]
+
+        if not await self._is_mod(server_id, mod_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                         "You need **Moderator** to use this command.", EmbedColor.ERROR)
+        try:
+            sb = await supa.get_client()
+            res = await (sb.table("mod_actions")
+                           .update({"reason": new_reason})
+                           .eq("server_id", server_id)
+                           .eq("case_number", case_number)
+                           .execute())
+            await self.send_embed(channel_id, "✅ Reason Updated",
+                                   f"Case #{case_number} reason set to: {new_reason}",
+                                   EmbedColor.SUCCESS)
+        except Exception as e:
+            logger.error(f"[reason] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
+
+    # ── clear (kept for compatibility) ─────────────────────────────────────────
+
+    @app_command(name="clear", description="Alias for !purge",
+                 usage="!clear <amount> [user_id]")
+    async def clear(self, interaction: Dict[str, Any],
+                    amount: int, user_id: Optional[str] = None):
+        await self.purge(interaction, amount, user_id)
 
 
-async def setup(bot: commands.Bot):
-    """Setup function for cog loading"""
-    await bot.add_cog(Moderation(bot, bot.db, bot.config))
+async def setup(adapter, db, config):
+    return Moderation(adapter, db, config)

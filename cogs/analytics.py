@@ -1,186 +1,186 @@
 """
-Analytics Cog for Logiq
-Server analytics and statistics tracking
+Analytics Cog — StoatMod
+Real server analytics from Supabase.
+
+Commands (Admin only):
+  !stats          — Full server analytics dashboard
+  !stats mod      — Moderation action breakdown
+  !stats economy  — Economy stats
+  !stats leveling — Top XP earners summary
 """
 
-import discord
-from discord import app_commands
-from discord.ext import commands
-from datetime import datetime, timedelta
-from typing import Optional
 import logging
+import os
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Any, Optional
 
+from adapters.cog_base import AdaptedCog, app_command
 from utils.embeds import EmbedFactory, EmbedColor
-from utils.permissions import is_admin
-from database.db_manager import DatabaseManager
+import database.supabase as supa
 
 logger = logging.getLogger(__name__)
 
 
-class Analytics(commands.Cog):
-    """Analytics and statistics cog"""
+class Analytics(AdaptedCog):
+    """Server analytics — Stoat-only, Supabase-backed"""
 
-    def __init__(self, bot: commands.Bot, db: DatabaseManager, config: dict):
-        self.bot = bot
-        self.db = db
-        self.config = config
-        self.module_config = config.get('modules', {}).get('analytics', {})
+    def __init__(self, adapter, db, config: dict):
+        super().__init__(adapter, db, config)
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        """Track message events"""
-        if not self.module_config.get('enabled', True):
-            return
+    async def _is_admin(self, server_id: str, user_id: str) -> bool:
+        if user_id == os.getenv("BOT_OWNER_ID", ""):
+            return True
+        try:
+            sb  = await supa.get_client()
+            res = await (sb.table("server_members")
+                           .select("is_admin,is_owner")
+                           .eq("server_id", server_id)
+                           .eq("user_id",   user_id)
+                           .maybe_single()
+                           .execute())
+            return bool(res and res.data and (res.data.get("is_admin") or res.data.get("is_owner")))
+        except Exception:
+            return False
 
-        if message.author.bot or not message.guild:
-            return
+    @app_command(name="stats", description="View server analytics (Admin)",
+                 usage="!stats [mod|economy|leveling]")
+    async def stats(self, interaction: Dict[str, Any], section: Optional[str] = None):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        user_id    = interaction["user_id"]
 
-        await self.db.log_event('message', {
-            'guild_id': message.guild.id,
-            'user_id': message.author.id,
-            'channel_id': message.channel.id
-        })
+        if not await self._is_admin(server_id, user_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                          "Only **Admins** can view analytics.", EmbedColor.ERROR)
 
-    @commands.Cog.listener()
-    async def on_member_join(self, member: discord.Member):
-        """Track member joins"""
-        if not self.module_config.get('enabled', True):
-            return
+        section = (section or "").lower()
 
-        await self.db.log_event('member_join', {
-            'guild_id': member.guild.id,
-            'user_id': member.id
-        })
+        try:
+            sb  = await supa.get_client()
+            now = datetime.now(timezone.utc)
+            d30 = (now - timedelta(days=30)).isoformat()
 
-    @commands.Cog.listener()
-    async def on_member_remove(self, member: discord.Member):
-        """Track member leaves"""
-        if not self.module_config.get('enabled', True):
-            return
+            if section == "mod":
+                await self._stats_mod(channel_id, server_id, sb, d30)
+            elif section == "economy":
+                await self._stats_economy(channel_id, server_id, sb)
+            elif section == "leveling":
+                await self._stats_leveling(channel_id, server_id, sb)
+            else:
+                await self._stats_overview(channel_id, server_id, sb, d30)
 
-        await self.db.log_event('member_leave', {
-            'guild_id': member.guild.id,
-            'user_id': member.id
-        })
+        except Exception as e:
+            logger.error(f"[stats] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
 
-    @app_commands.command(name="analytics", description="View server analytics")
-    @app_commands.describe(days="Number of days to analyze (default: 7)")
-    @is_admin()
-    async def analytics(self, interaction: discord.Interaction, days: int = 7):
-        """View server analytics"""
-        if days < 1 or days > 365:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Range", "Days must be between 1 and 365"),
-                ephemeral=True
-            )
-            return
+    async def _stats_overview(self, channel_id, server_id, sb, d30):
+        # Members
+        mem_res  = await (sb.table("server_members")
+                            .select("id", count="exact")
+                            .eq("server_id", server_id)
+                            .is_("left_at",  "null")
+                            .execute())
+        members = mem_res.count or 0
 
-        await interaction.response.defer()
+        # New members (30d)
+        new_res  = await (sb.table("server_members")
+                            .select("id", count="exact")
+                            .eq("server_id", server_id)
+                            .gte("joined_at", d30)
+                            .execute())
+        new_members = new_res.count or 0
 
-        # Calculate time range
-        end_time = datetime.utcnow().timestamp()
-        start_time = (datetime.utcnow() - timedelta(days=days)).timestamp()
+        # Mod actions (30d)
+        mod_res  = await (sb.table("mod_actions")
+                            .select("id", count="exact")
+                            .eq("server_id",  server_id)
+                            .gte("created_at", d30)
+                            .execute())
+        mod_actions = mod_res.count or 0
 
-        # Get analytics data
-        messages = await self.db.get_analytics(
-            interaction.guild.id,
-            event_type='message',
-            start_time=start_time,
-            end_time=end_time
-        )
+        # Open tickets
+        tkt_res  = await (sb.table("tickets")
+                            .select("id", count="exact")
+                            .eq("server_id", server_id)
+                            .eq("status",    "open")
+                            .execute())
+        open_tickets = tkt_res.count or 0
 
-        joins = await self.db.get_analytics(
-            interaction.guild.id,
-            event_type='member_join',
-            start_time=start_time,
-            end_time=end_time
-        )
-
-        leaves = await self.db.get_analytics(
-            interaction.guild.id,
-            event_type='member_leave',
-            start_time=start_time,
-            end_time=end_time
-        )
-
-        # Calculate stats
-        total_messages = len(messages)
-        total_joins = len(joins)
-        total_leaves = len(leaves)
-        net_growth = total_joins - total_leaves
-
-        # Most active users
-        user_message_counts = {}
-        for msg in messages:
-            user_id = msg.get('user_id')
-            user_message_counts[user_id] = user_message_counts.get(user_id, 0) + 1
-
-        top_users = sorted(user_message_counts.items(), key=lambda x: x[1], reverse=True)[:5]
-        top_users_text = "\n".join([
-            f"{i + 1}. <@{user_id}>: {count} messages"
-            for i, (user_id, count) in enumerate(top_users)
-        ]) if top_users else "No data"
+        # Active giveaways
+        gw_res   = await (sb.table("giveaways")
+                            .select("id", count="exact")
+                            .eq("server_id", server_id)
+                            .eq("status",    "active")
+                            .execute())
+        active_gw = gw_res.count or 0
 
         embed = EmbedFactory.create(
-            title=f"📊 Server Analytics - Last {days} Days",
+            title="📊 Server Analytics",
+            description=(
+                f"**👥 Active Members:** {members}\n"
+                f"**📈 New (30d):** {new_members}\n"
+                f"**🛡️ Mod Actions (30d):** {mod_actions}\n"
+                f"**🎫 Open Tickets:** {open_tickets}\n"
+                f"**🎉 Active Giveaways:** {active_gw}\n\n"
+                "**Sections:** `!stats mod` · `!stats economy` · `!stats leveling`"
+            ),
             color=EmbedColor.INFO,
-            fields=[
-                {"name": "💬 Total Messages", "value": str(total_messages), "inline": True},
-                {"name": "👋 Members Joined", "value": str(total_joins), "inline": True},
-                {"name": "🚪 Members Left", "value": str(total_leaves), "inline": True},
-                {"name": "📈 Net Growth", "value": str(net_growth), "inline": True},
-                {"name": "📅 Period", "value": f"{days} days", "inline": True},
-                {"name": "⏰ Generated", "value": datetime.utcnow().strftime("%Y-%m-%d %H:%M"), "inline": True},
-                {"name": "🏆 Most Active Users", "value": top_users_text, "inline": False}
-            ]
+            footer="Last 30 days unless noted"
+        )
+        await self.send_message(channel_id, embed=embed)
+
+    async def _stats_mod(self, channel_id, server_id, sb, d30):
+        res = await (sb.table("mod_actions")
+                       .select("action_type")
+                       .eq("server_id",  server_id)
+                       .gte("created_at", d30)
+                       .execute())
+        rows = (res.data if res else None) or []
+        counts: dict = {}
+        for r in rows:
+            t = r["action_type"]
+            counts[t] = counts.get(t, 0) + 1
+
+        lines = [f"**{k.upper()}**: {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1])]
+        await self.send_embed(
+            channel_id, "🛡️ Mod Actions — Last 30 Days",
+            "\n".join(lines) or "No mod actions in the last 30 days.",
+            EmbedColor.WARNING
         )
 
-        await interaction.followup.send(embed=embed)
-        logger.info(f"Analytics generated for {interaction.guild}")
+    async def _stats_economy(self, channel_id, server_id, sb):
+        # Total currency in circulation
+        res = await (sb.table("server_members")
+                       .select("balance")
+                       .eq("server_id", server_id)
+                       .is_("left_at",  "null")
+                       .execute())
+        balances = [r.get("balance", 0) for r in ((res.data if res else None) or [])]
+        total    = sum(balances)
+        avg      = int(total / len(balances)) if balances else 0
+        top      = max(balances) if balances else 0
 
-    @app_commands.command(name="activity", description="View recent server activity")
-    @is_admin()
-    async def activity(self, interaction: discord.Interaction):
-        """View recent activity"""
-        # Get last 24 hours of activity
-        end_time = datetime.utcnow().timestamp()
-        start_time = (datetime.utcnow() - timedelta(hours=24)).timestamp()
-
-        events = await self.db.get_analytics(
-            interaction.guild.id,
-            start_time=start_time,
-            end_time=end_time
+        await self.send_embed(
+            channel_id, "💎 Economy Stats",
+            f"**Total in circulation:** {total:,}\n"
+            f"**Average balance:** {avg:,}\n"
+            f"**Highest balance:** {top:,}\n"
+            f"**Active wallets:** {len(balances)}",
+            EmbedColor.ECONOMY
         )
 
-        if not events:
-            await interaction.response.send_message(
-                embed=EmbedFactory.info("No Activity", "No recent activity data available"),
-                ephemeral=True
-            )
-            return
-
-        # Group by hour
-        hourly_activity = {}
-        for event in events:
-            hour = datetime.fromtimestamp(event['timestamp']).strftime("%Y-%m-%d %H:00")
-            hourly_activity[hour] = hourly_activity.get(hour, 0) + 1
-
-        # Create activity chart (text-based)
-        chart_text = ""
-        for hour, count in sorted(hourly_activity.items())[-12:]:  # Last 12 hours
-            bar = "█" * min(count // 10, 20)
-            chart_text += f"{hour}: {bar} ({count})\n"
-
-        embed = EmbedFactory.create(
-            title="📈 Server Activity (Last 24 Hours)",
-            description=f"```\n{chart_text}\n```",
-            color=EmbedColor.INFO
+    async def _stats_leveling(self, channel_id, server_id, sb):
+        res = await sb.rpc("get_leaderboard",
+                            {"p_server_id": server_id, "p_limit": 5}).execute()
+        rows = (res.data if res else None) or []
+        lines = [f"**#{r['rank']}** <@{r['user_id']}> — Lv {r['level']} ({r['xp']:,} XP)"
+                 for r in rows]
+        await self.send_embed(
+            channel_id, "📈 Top XP Earners",
+            "\n".join(lines) or "No leveling data yet.",
+            EmbedColor.LEVELING
         )
-        embed.set_footer(text=f"Total events: {len(events)}")
-
-        await interaction.response.send_message(embed=embed)
 
 
-async def setup(bot: commands.Bot):
-    """Setup function for cog loading"""
-    await bot.add_cog(Analytics(bot, bot.db, bot.config))
+async def setup(adapter, db, config):
+    return Analytics(adapter, db, config)

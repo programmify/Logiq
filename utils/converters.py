@@ -1,195 +1,86 @@
 """
-Type converters and parsers for Logiq
+Type Converters - Stoat-only utilities
 """
 
 import re
 from typing import Optional
-from datetime import datetime, timedelta
 
 
 class TimeConverter:
     """Convert time strings to seconds"""
 
-    TIME_REGEX = re.compile(r"(\d+)\s*([smhdw])")
-    TIME_UNITS = {
-        's': 1,
-        'm': 60,
-        'h': 3600,
-        'd': 86400,
-        'w': 604800
-    }
-
-    @classmethod
-    def parse(cls, time_string: str) -> Optional[int]:
+    @staticmethod
+    def parse(duration: str) -> Optional[int]:
+        """Parse duration string to seconds
+        
+        Examples:
+            "5m" -> 300
+            "1h" -> 3600
+            "2d" -> 172800
         """
-        Parse time string to seconds
+        duration = duration.lower().strip()
 
-        Args:
-            time_string: Time string (e.g., "1h", "30m", "2d")
-
-        Returns:
-            Total seconds or None if invalid
-        """
-        time_string = time_string.lower().strip()
-        matches = cls.TIME_REGEX.findall(time_string)
-
-        if not matches:
+        # Match pattern: number + unit
+        match = re.match(r'(\d+)([smhd])', duration)
+        if not match:
             return None
 
-        total_seconds = 0
-        for amount, unit in matches:
-            total_seconds += int(amount) * cls.TIME_UNITS.get(unit, 0)
+        amount, unit = match.groups()
+        amount = int(amount)
 
-        return total_seconds if total_seconds > 0 else None
+        units = {
+            's': 1,
+            'm': 60,
+            'h': 3600,
+            'd': 86400
+        }
 
-    @classmethod
-    def format_seconds(cls, seconds: int) -> str:
+        return amount * units.get(unit, 0)
+
+
+class RoleConverter:
+    """Parse role mentions"""
+
+    @staticmethod
+    def parse_role_id(mention: str) -> Optional[str]:
+        """Extract role ID from <@&123> format"""
+        match = re.match(r'<@&(\d+)>', mention)
+        return match.group(1) if match else None
+
+
+class ChannelConverter:
+    """Parse channel mentions"""
+
+    @staticmethod
+    def parse_channel_id(mention: str) -> Optional[str]:
+        """Extract channel ID from <#123> format"""
+        match = re.match(r'<#(\d+)>', mention)
+        return match.group(1) if match else None
+
+
+class UserConverter:
+    """Parse Stoat user mentions and ULIDs"""
+
+    # Stoat ULIDs: 26 chars, Crockford base32 (digits + most uppercase letters)
+    _ULID_RE = re.compile(r'^[0-9A-HJKMNP-TV-Z]{26}$')
+    # Mention format: <@ULID> or legacy <@!numeric>
+    _MENTION_RE = re.compile(r'<@!?([0-9A-HJKMNP-TV-Z]{26}|\d+)>')
+
+    @staticmethod
+    def parse_user_id(value: Optional[str]) -> Optional[str]:
         """
-        Format seconds to readable string
-
-        Args:
-            seconds: Number of seconds
-
-        Returns:
-            Formatted string (e.g., "1h 30m")
+        Extract a valid Stoat user ID from:
+          - <@01KHXXX...> mention format
+          - a raw ULID string
+        Returns None if the value is not a valid mention or ULID.
         """
-        if seconds < 60:
-            return f"{seconds}s"
-
-        parts = []
-        for unit, divisor in [('w', 604800), ('d', 86400), ('h', 3600), ('m', 60)]:
-            if seconds >= divisor:
-                value = seconds // divisor
-                parts.append(f"{value}{unit}")
-                seconds %= divisor
-
-        if seconds > 0:
-            parts.append(f"{seconds}s")
-
-        return " ".join(parts)
-
-    @classmethod
-    def to_datetime(cls, time_string: str) -> Optional[datetime]:
-        """
-        Convert time string to future datetime
-
-        Args:
-            time_string: Time string
-
-        Returns:
-            Future datetime or None
-        """
-        seconds = cls.parse(time_string)
-        if seconds:
-            return datetime.utcnow() + timedelta(seconds=seconds)
+        if not value:
+            return None
+        # Try mention format first
+        match = UserConverter._MENTION_RE.match(value.strip())
+        if match:
+            return match.group(1)
+        # Try raw ULID
+        if UserConverter._ULID_RE.match(value.strip()):
+            return value.strip()
         return None
-
-
-class MessageConverter:
-    """Convert and format messages"""
-
-    @staticmethod
-    def truncate(text: str, max_length: int = 2000, suffix: str = "...") -> str:
-        """
-        Truncate text to max length
-
-        Args:
-            text: Input text
-            max_length: Maximum length
-            suffix: Suffix to add when truncated
-
-        Returns:
-            Truncated text
-        """
-        if len(text) <= max_length:
-            return text
-        return text[:max_length - len(suffix)] + suffix
-
-    @staticmethod
-    def escape_markdown(text: str) -> str:
-        """
-        Escape markdown characters
-
-        Args:
-            text: Input text
-
-        Returns:
-            Escaped text
-        """
-        special_chars = ['*', '_', '`', '~', '|', '>', '#']
-        for char in special_chars:
-            text = text.replace(char, f'\\{char}')
-        return text
-
-    @staticmethod
-    def format_list(items: list, numbered: bool = False) -> str:
-        """
-        Format list as string
-
-        Args:
-            items: List of items
-            numbered: Use numbered list
-
-        Returns:
-            Formatted string
-        """
-        if numbered:
-            return "\n".join(f"{i}. {item}" for i, item in enumerate(items, 1))
-        return "\n".join(f"• {item}" for item in items)
-
-
-class NumberConverter:
-    """Convert and format numbers"""
-
-    @staticmethod
-    def format_number(number: int) -> str:
-        """
-        Format number with commas
-
-        Args:
-            number: Input number
-
-        Returns:
-            Formatted string
-        """
-        return f"{number:,}"
-
-    @staticmethod
-    def parse_number(text: str) -> Optional[int]:
-        """
-        Parse number from text (handles k, m, b suffixes)
-
-        Args:
-            text: Input text
-
-        Returns:
-            Parsed number or None
-        """
-        text = text.lower().strip()
-        multipliers = {'k': 1000, 'm': 1000000, 'b': 1000000000}
-
-        for suffix, multiplier in multipliers.items():
-            if text.endswith(suffix):
-                try:
-                    return int(float(text[:-1]) * multiplier)
-                except ValueError:
-                    return None
-
-        try:
-            return int(text)
-        except ValueError:
-            return None
-
-    @staticmethod
-    def format_percentage(value: float, decimals: int = 1) -> str:
-        """
-        Format percentage
-
-        Args:
-            value: Percentage value (0-100)
-            decimals: Number of decimal places
-
-        Returns:
-            Formatted percentage string
-        """
-        return f"{value:.{decimals}f}%"

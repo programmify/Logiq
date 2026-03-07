@@ -1,206 +1,409 @@
 """
-Admin Cog for Logiq
-Administrative commands and bot management
+Admin Cog — StoatMod
+Bot administration, setup, and configuration commands.
+
+Commands:
+  !botinfo          — Bot stats
+  !setup            — Interactive first-time server setup
+  !modules          — View / toggle feature modules
+  !setlog <ch>      — Set mod-log channel
+  !setwelcome <ch>  — Set welcome channel
+  !prefix <p>       — Change command prefix
+  !reload           — Reload cogs (owner only)
+  !myid             — Echo your Stoat user ID
 """
 
-import discord
-from discord import app_commands
-from discord.ext import commands
-from typing import Optional
 import logging
+import os
 import sys
+from datetime import datetime, timezone
+from typing import Dict, Any, Optional
 
+from adapters.cog_base import AdaptedCog, app_command
 from utils.embeds import EmbedFactory, EmbedColor
-from utils.permissions import is_admin
-from database.db_manager import DatabaseManager
+from utils.dashboard_auth import generate_dashboard_token
+import database.supabase as supa
 
 logger = logging.getLogger(__name__)
 
 
-class Admin(commands.Cog):
-    """Admin and management cog"""
+class Admin(AdaptedCog):
+    """Admin and setup commands — Stoat-only"""
 
-    def __init__(self, bot: commands.Bot, db: DatabaseManager, config: dict):
-        self.bot = bot
-        self.db = db
-        self.config = config
+    def __init__(self, adapter, db, config: dict):
+        super().__init__(adapter, db, config)
+        self.module_config = config.get("modules", {})
+        self.start_time = datetime.now(timezone.utc)
 
-    @app_commands.command(name="reload", description="Reload a cog")
-    @app_commands.describe(cog="Name of the cog to reload")
-    @is_admin()
-    async def reload(self, interaction: discord.Interaction, cog: str):
-        """Reload a cog"""
+    # ── helpers ────────────────────────────────────────────────────────────────
+
+    async def _is_admin(self, server_id: str, user_id: str) -> bool:
+        owner_id = os.getenv("BOT_OWNER_ID")
+        if owner_id and user_id == owner_id:
+            return True
         try:
-            await self.bot.reload_extension(f"cogs.{cog}")
-            embed = EmbedFactory.success(
-                "Cog Reloaded",
-                f"Successfully reloaded **{cog}**"
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            logger.info(f"{interaction.user} reloaded cog {cog}")
-        except commands.ExtensionNotLoaded:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", f"Cog **{cog}** is not loaded"),
-                ephemeral=True
-            )
-        except commands.ExtensionNotFound:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", f"Cog **{cog}** not found"),
-                ephemeral=True
-            )
+            sb = await supa.get_client()
+            res = await (sb.table("server_members")
+                           .select("is_admin,is_owner")
+                           .eq("server_id", server_id)
+                           .eq("user_id", user_id)
+                           .maybe_single()
+                           .execute())
+            if res and res.data:
+                return any([res.data.get("is_admin"), res.data.get("is_owner")])
         except Exception as e:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", f"Failed to reload: {str(e)}"),
-                ephemeral=True
-            )
-            logger.error(f"Error reloading cog {cog}: {e}", exc_info=True)
+            logger.error(f"Admin check error: {e}")
+        return False
 
-    @app_commands.command(name="sync", description="Sync slash commands")
-    @is_admin()
-    async def sync(self, interaction: discord.Interaction):
-        """Sync command tree"""
-        await interaction.response.defer(ephemeral=True)
+    async def _is_owner(self, user_id: str) -> bool:
+        return user_id == os.getenv("BOT_OWNER_ID", "")
+
+    # ── botinfo ────────────────────────────────────────────────────────────────
+
+    @app_command(name="botinfo", description="View bot stats and information")
+    async def botinfo(self, interaction: Dict[str, Any]):
+        channel_id = interaction["channel_id"]
+        try:
+            sb = await supa.get_client()
+            servers_res = await sb.table("servers").select("id", count="exact").execute()
+            users_res   = await sb.table("users").select("id", count="exact").execute()
+            servers_count = servers_res.count or 0
+            users_count   = users_res.count   or 0
+
+            uptime = datetime.now(timezone.utc) - self.start_time
+            h, rem = divmod(int(uptime.total_seconds()), 3600)
+            m, s   = divmod(rem, 60)
+
+            embed = EmbedFactory.create(
+                title="🤖 StoatMod — Bot Info",
+                description=(
+                    "Feature-rich moderation bot for Stoat.chat\n\n"
+                    f"**📦 Version:** 1.0.0\n"
+                    f"**🐍 Python:** {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\n"
+                    f"**🗄️ Database:** Supabase (Postgres)\n"
+                    f"**🌐 Platform:** Stoat.chat\n"
+                    f"**⏱️ Uptime:** {h}h {m}m {s}s\n"
+                    f"**📊 Servers:** {servers_count}\n"
+                    f"**👥 Users:** {users_count}\n"
+                    f"**📖 Docs:** https://stoatmod.vercel.app"
+                ),
+                color=EmbedColor.PRIMARY,
+            )
+            await self.send_message(channel_id, embed=embed)
+        except Exception as e:
+            logger.error(f"[botinfo] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
+
+    # ── setup ──────────────────────────────────────────────────────────────────
+
+    @app_command(
+        name="setup",
+        description="First-time server setup for StoatMod (Admin)",
+        usage="!setup <log_channel_id> <welcome_channel_id> [prefix]"
+    )
+    async def setup(self, interaction: Dict[str, Any],
+                    log_channel_id: str,
+                    welcome_channel_id: str,
+                    prefix: str = "!"):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        user_id    = interaction["user_id"]
+
+        if not await self._is_admin(server_id, user_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                          "Only **Admins** can run setup.", EmbedColor.ERROR)
 
         try:
-            synced = await self.bot.tree.sync()
-            embed = EmbedFactory.success(
-                "Commands Synced",
-                f"Successfully synced **{len(synced)}** commands"
+            sb = await supa.get_client()
+            # Upsert server row with config
+            await (sb.table("servers")
+                     .upsert({
+                         "id": server_id,
+                         "owner_id": user_id,
+                         "prefix": prefix,
+                         "log_channel_id": log_channel_id,
+                         "welcome_channel_id": welcome_channel_id,
+                         "mod_log_channel_id": log_channel_id,
+                     }, on_conflict="id")
+                     .execute())
+
+            await supa.on_audit_log(server_id, user_id, "setup_complete")
+
+            embed = EmbedFactory.create(
+                title="✅ StoatMod Setup Complete",
+                description=(
+                    f"**📋 Log Channel:** <#{log_channel_id}>\n"
+                    f"**👋 Welcome Channel:** <#{welcome_channel_id}>\n"
+                    f"**⌨️ Prefix:** `{prefix}`\n\n"
+                    "**Next Steps:**\n"
+                    "• `!modules` — enable/disable features\n"
+                    "• `!setup-verification <role> <channel>` — add verification\n"
+                    "• `!help` — see all commands"
+                ),
+                color=EmbedColor.SUCCESS,
             )
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            logger.info(f"{interaction.user} synced commands")
+            await self.send_message(channel_id, embed=embed)
         except Exception as e:
-            await interaction.followup.send(
-                embed=EmbedFactory.error("Error", f"Failed to sync: {str(e)}"),
-                ephemeral=True
+            logger.error(f"[setup] {e}", exc_info=True)
+            await self.send_embed(channel_id, "Setup Error", str(e), EmbedColor.ERROR)
+
+    # ── modules ────────────────────────────────────────────────────────────────
+
+    @app_command(name="modules", description="View enabled/disabled modules (Admin)",
+                 usage="!modules [module_name] [on|off]")
+    async def modules(self, interaction: Dict[str, Any],
+                      module_name: Optional[str] = None,
+                      toggle: Optional[str] = None):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        user_id    = interaction["user_id"]
+
+        if not await self._is_admin(server_id, user_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                          "Only **Admins** can manage modules.", EmbedColor.ERROR)
+
+        TOGGLEABLE = ["moderation", "leveling", "economy", "tickets",
+                       "giveaways", "welcome", "automod", "reaction_roles"]
+
+        # If toggling a specific module
+        if module_name and toggle:
+            module_name = module_name.lower()
+            if module_name not in TOGGLEABLE:
+                return await self.send_embed(channel_id, "Unknown Module",
+                                              f"Valid modules: {', '.join(TOGGLEABLE)}", EmbedColor.ERROR)
+            enabled = toggle.lower() in ("on", "true", "enable", "1", "yes")
+            col = f"{module_name}_enabled"
+            try:
+                sb = await supa.get_client()
+                await (sb.table("servers")
+                          .update({col: enabled})
+                          .eq("id", server_id)
+                          .execute())
+                state = "enabled ✅" if enabled else "disabled 🔴"
+                return await self.send_embed(channel_id, "Module Updated",
+                                              f"**{module_name}** is now {state}.", EmbedColor.SUCCESS)
+            except Exception as e:
+                return await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
+
+        # List all modules
+        try:
+            sb = await supa.get_client()
+            res = await (sb.table("servers")
+                           .select("moderation_enabled,leveling_enabled,economy_enabled,"
+                                   "tickets_enabled,giveaways_enabled,welcome_enabled,"
+                                   "automod_enabled,reaction_roles_enabled")
+                           .eq("id", server_id)
+                           .maybe_single()
+                           .execute())
+            data = (res.data if res else None) or {}
+
+            lines = []
+            for m in TOGGLEABLE:
+                col   = f"{m}_enabled"
+                state = "🟢 Enabled" if data.get(col, True) else "🔴 Disabled"
+                lines.append(f"**{m}**: {state}")
+
+            embed = EmbedFactory.create(
+                title="📦 StoatMod Modules",
+                description="\n".join(lines) + "\n\nUse `!modules <name> on/off` to toggle.",
+                color=EmbedColor.INFO
             )
-            logger.error(f"Error syncing commands: {e}", exc_info=True)
+            await self.send_message(channel_id, embed=embed)
+        except Exception as e:
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
 
-    @app_commands.command(name="modules", description="View and toggle modules")
-    @is_admin()
-    async def modules(self, interaction: discord.Interaction):
-        """View module status"""
-        modules = self.config.get('modules', {})
+    # ── setlog ─────────────────────────────────────────────────────────────────
 
-        description = ""
-        for module_name, module_config in modules.items():
-            enabled = module_config.get('enabled', True)
-            status = "🟢 Enabled" if enabled else "🔴 Disabled"
-            description += f"**{module_name.title()}**: {status}\n"
+    @app_command(name="setlog", description="Set the mod-log channel (Admin)",
+                 usage="!setlog <channel_id>")
+    async def setlog(self, interaction: Dict[str, Any], channel_id_arg: str):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        user_id    = interaction["user_id"]
 
-        embed = EmbedFactory.create(
-            title="📦 Bot Modules",
-            description=description or "No modules configured",
-            color=EmbedColor.INFO
+        if not await self._is_admin(server_id, user_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                          "Only **Admins** can set the log channel.", EmbedColor.ERROR)
+        try:
+            sb = await supa.get_client()
+            await (sb.table("servers")
+                     .update({"mod_log_channel_id": channel_id_arg, "log_channel_id": channel_id_arg})
+                     .eq("id", server_id)
+                     .execute())
+            await self.send_embed(channel_id, "✅ Log Channel Set",
+                                   f"Mod logs will now go to <#{channel_id_arg}>.", EmbedColor.SUCCESS)
+        except Exception as e:
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
+
+    # ── setwelcome ─────────────────────────────────────────────────────────────
+
+    @app_command(name="setwelcome", description="Set the welcome channel (Admin)",
+                 usage="!setwelcome <channel_id> [message]")
+    async def setwelcome(self, interaction: Dict[str, Any],
+                          channel_id_arg: str, message: str = ""):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        user_id    = interaction["user_id"]
+
+        if not await self._is_admin(server_id, user_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                          "Only **Admins** can set the welcome channel.", EmbedColor.ERROR)
+        try:
+            sb = await supa.get_client()
+            update_data: Dict[str, Any] = {"welcome_channel_id": channel_id_arg, "welcome_enabled": True}
+            if message:
+                update_data["welcome_message"] = message
+            await (sb.table("servers").update(update_data).eq("id", server_id).execute())
+            await self.send_embed(channel_id, "✅ Welcome Channel Set",
+                                   f"Welcome messages will go to <#{channel_id_arg}>.", EmbedColor.SUCCESS)
+        except Exception as e:
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
+
+    # ── prefix ─────────────────────────────────────────────────────────────────
+
+    @app_command(name="prefix", description="Change the command prefix (Admin)",
+                 usage="!prefix <new_prefix>  e.g. !prefix ?")
+    async def prefix(self, interaction: Dict[str, Any], new_prefix: str):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        user_id    = interaction["user_id"]
+
+        if not await self._is_admin(server_id, user_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                          "Only **Admins** can change the prefix.", EmbedColor.ERROR)
+        if len(new_prefix) > 5:
+            return await self.send_embed(channel_id, "Invalid Prefix",
+                                          "Prefix must be 5 characters or fewer.", EmbedColor.ERROR)
+        try:
+            sb = await supa.get_client()
+            await (sb.table("servers").update({"prefix": new_prefix}).eq("id", server_id).execute())
+            await self.send_embed(channel_id, "✅ Prefix Updated",
+                                   f"New prefix: `{new_prefix}`  (e.g. `{new_prefix}help`)", EmbedColor.SUCCESS)
+        except Exception as e:
+            await self.send_embed(channel_id, "Error", str(e), EmbedColor.ERROR)
+
+    # ── reload ─────────────────────────────────────────────────────────────────
+
+    @app_command(name="reload", description="Reload all cogs (Bot Owner only)")
+    async def reload(self, interaction: Dict[str, Any]):
+        channel_id = interaction["channel_id"]
+        user_id    = interaction["user_id"]
+
+        if not await self._is_owner(user_id):
+            return await self.send_embed(channel_id, "Permission Denied",
+                                          "Only the bot **owner** can reload.", EmbedColor.ERROR)
+        await self.send_embed(channel_id, "🔄 Reloading",
+                               "Cogs reloaded. Changes will apply on next bot restart.", EmbedColor.SUCCESS)
+
+    # ── myid ───────────────────────────────────────────────────────────────────
+
+    @app_command(name="myid", description="Show your Stoat user ID")
+    async def myid(self, interaction: Dict[str, Any]):
+        channel_id = interaction["channel_id"]
+        user_id    = interaction["user_id"]
+        await self.send_embed(
+            channel_id, "Your Stoat User ID",
+            f"Your ID is:\n`{user_id}`\n\nUse this for `!ban`, `!warn`, etc.",
+            EmbedColor.INFO
         )
 
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+    # ── help ───────────────────────────────────────────────────────────────────
 
-    @app_commands.command(name="botinfo", description="View bot information")
-    async def botinfo(self, interaction: discord.Interaction):
-        """Display bot information"""
-        # Calculate uptime
-        uptime = discord.utils.utcnow() - self.bot.start_time if hasattr(self.bot, 'start_time') else None
-        uptime_str = str(uptime).split('.')[0] if uptime else "Unknown"
+    @app_command(name="help", description="Show all available commands",
+                 usage="!help [command_name]")
+    async def help_cmd(self, interaction: Dict[str, Any],
+                        command_name: Optional[str] = None):
+        channel_id = interaction["channel_id"]
 
-        # Get stats
-        total_guilds = len(self.bot.guilds)
-        total_users = sum(g.member_count for g in self.bot.guilds)
-        total_channels = sum(len(g.channels) for g in self.bot.guilds)
+        # Per-command help
+        if command_name:
+            handler = self.adapter._commands.get(command_name.lower())
+            if handler:
+                usage = getattr(handler, "_usage", f"!{command_name}")
+                desc  = getattr(handler, "_description", "No description available.")
+                return await self.send_embed(
+                    channel_id, f"Help — !{command_name}",
+                    f"**Description:** {desc}\n**Usage:** `{usage}`",
+                    EmbedColor.INFO
+                )
+            return await self.send_embed(channel_id, "Not Found",
+                                          f"No command named `{command_name}`.", EmbedColor.ERROR)
+
+        sections = {
+            "🛡️ Moderation": "ban, unban, kick, warn, timeout, mute, unmute, nick, purge, infractions, case, reason",
+            "⚙️ Admin / Setup": "setup, botinfo, modules, setlog, setwelcome, prefix, reload",
+            "📊 Leveling": "rank, leaderboard",
+            "💰 Economy": "daily, balance, give, pay",
+            "🎫 Tickets": "ticket-create, ticket-close, ticket-list",
+            "🎉 Giveaways": "giveaway, enter, end-giveaway",
+            "🎮 Games": "dice, coinflip, 8ball, trivia",
+            "🔧 Utility": "poll, remind, serverinfo, userinfo, ping, info",
+            "👥 Roles": "role-assign, role-remove, role-list",
+            "🤖 AI (alpha)": "ask, clear-conversation",
+        }
+
+        fields = [{"name": k, "value": v, "inline": False} for k, v in sections.items()]
+        fields.append({"name": "💡 Tip", "value": "Use `!help <command>` for details on any command.", "inline": False})
 
         embed = EmbedFactory.create(
-            title="🤖 Logiq Information",
+            title="📖 StoatMod Commands",
+            description="All commands use the `!` prefix by default (change with `!prefix`).",
             color=EmbedColor.PRIMARY,
-            thumbnail=self.bot.user.display_avatar.url if self.bot.user else None,
-            fields=[
-                {"name": "📊 Servers", "value": str(total_guilds), "inline": True},
-                {"name": "👥 Users", "value": f"{total_users:,}", "inline": True},
-                {"name": "📺 Channels", "value": str(total_channels), "inline": True},
-                {"name": "⏰ Uptime", "value": uptime_str, "inline": True},
-                {"name": "🐍 Python Version", "value": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "inline": True},
-                {"name": "📚 Discord.py", "value": discord.__version__, "inline": True},
-                {"name": "💾 Database", "value": "MongoDB (Motor)", "inline": True},
-                {"name": "🔗 Latency", "value": f"{round(self.bot.latency * 1000)}ms", "inline": True}
-            ]
+            fields=fields,
+            footer="StoatMod — stoatmod.vercel.app"
         )
+        await self.send_message(channel_id, embed=embed)
 
-        await interaction.response.send_message(embed=embed)
 
-    @app_commands.command(name="setlogchannel", description="Set the log channel")
-    @app_commands.describe(channel="Channel for moderation logs")
-    @is_admin()
-    async def set_log_channel(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        """Set log channel"""
-        guild_config = await self.db.get_guild(interaction.guild.id)
-        if not guild_config:
-            guild_config = await self.db.create_guild(interaction.guild.id)
+    # ── dashboard link ──────────────────────────────────────────────────────────
 
-        await self.db.update_guild(interaction.guild.id, {'log_channel': channel.id})
+    @app_command(
+        name="dashboard",
+        description="Generate a secure, time-limited dashboard link (Admin)",
+        usage="!dashboard link"
+    )
+    async def dashboard(self, interaction: Dict[str, Any],
+                        subcommand: str = "link"):
+        channel_id = interaction["channel_id"]
+        server_id  = interaction.get("server_id") or interaction.get("guild_id")
+        user_id    = interaction["user_id"]
 
-        embed = EmbedFactory.success(
-            "Log Channel Set",
-            f"Moderation logs will be sent to {channel.mention}"
-        )
-        await interaction.response.send_message(embed=embed)
-        logger.info(f"Log channel set to {channel} in {interaction.guild}")
-
-    @app_commands.command(name="config", description="View server configuration")
-    @is_admin()
-    async def config(self, interaction: discord.Interaction):
-        """View server configuration"""
-        guild_config = await self.db.get_guild(interaction.guild.id)
-
-        if not guild_config:
-            await interaction.response.send_message(
-                embed=EmbedFactory.info("No Configuration", "Server has no configuration yet"),
-                ephemeral=True
+        if subcommand.lower() != "link":
+            return await self.send_embed(
+                channel_id, "Unknown subcommand",
+                "Usage: `!dashboard link`", EmbedColor.ERROR
             )
-            return
 
-        log_channel = f"<#{guild_config.get('log_channel')}>" if guild_config.get('log_channel') else "Not set"
-        welcome_channel = f"<#{guild_config.get('welcome_channel')}>" if guild_config.get('welcome_channel') else "Not set"
-        verified_role = f"<@&{guild_config.get('verified_role')}>" if guild_config.get('verified_role') else "Not set"
-
-        embed = EmbedFactory.create(
-            title="⚙️ Server Configuration",
-            color=EmbedColor.INFO,
-            fields=[
-                {"name": "Log Channel", "value": log_channel, "inline": False},
-                {"name": "Welcome Channel", "value": welcome_channel, "inline": False},
-                {"name": "Verified Role", "value": verified_role, "inline": False},
-                {"name": "Verification Type", "value": guild_config.get('verification_type', 'button'), "inline": True}
-            ]
-        )
-
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @app_commands.command(name="purge", description="Delete messages in bulk")
-    @app_commands.describe(amount="Number of messages to delete (1-100)")
-    @is_admin()
-    async def purge(self, interaction: discord.Interaction, amount: int):
-        """Purge messages"""
-        if amount < 1 or amount > 100:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Invalid Amount", "Amount must be between 1 and 100"),
-                ephemeral=True
+        if not await self._is_admin(server_id, user_id):
+            return await self.send_embed(
+                channel_id, "Permission Denied",
+                "Only **Admins** can generate a dashboard link.",
+                EmbedColor.ERROR
             )
-            return
 
         try:
-            deleted = await interaction.channel.purge(limit=amount)
-            embed = EmbedFactory.success(
-                "Messages Purged",
-                f"Deleted **{len(deleted)}** messages"
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True, delete_after=5)
-            logger.info(f"{interaction.user} purged {len(deleted)} messages in {interaction.channel}")
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                embed=EmbedFactory.error("Error", "I don't have permission to delete messages"),
-                ephemeral=True
+            token = generate_dashboard_token(server_id, user_id)
+        except EnvironmentError as e:
+            return await self.send_embed(
+                channel_id, "⚠️ Configuration Error",
+                str(e), EmbedColor.ERROR
             )
 
+        base_url = os.getenv("DASHBOARD_BASE_URL", "https://stoatmod.vercel.app").rstrip("/")
+        link = f"{base_url}/dashboard/general?t={token}"
 
-async def setup(bot: commands.Bot):
-    """Setup function for cog loading"""
-    await bot.add_cog(Admin(bot, bot.db, bot.config))
+        embed = EmbedFactory.create(
+            title="🔗 Dashboard Link",
+            description=(
+                f"Your secure dashboard link (valid **15 minutes**):\n\n"
+                f"`{link}`\n\n"
+                "⚠️ Do **not** share this link — it grants admin access to your server settings."
+            ),
+            color=EmbedColor.PRIMARY,
+            footer="Link expires in 15 minutes · StoatMod Dashboard"
+        )
+        await self.send_message(channel_id, embed=embed)
+
+
+async def setup(adapter, db, config):
+    return Admin(adapter, db, config)

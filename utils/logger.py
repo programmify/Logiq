@@ -1,112 +1,93 @@
 """
-Logging utility for Logiq
-Configures structured logging with file and console output
+Logger Configuration - Stoat bot logger
 """
 
 import logging
-import logging.handlers
+from logging import config
 import os
-from pathlib import Path
-from typing import Optional
+from typing import Dict, Any
+import sys
 
 
-def setup_logger(
-    name: str = "Logiq",
-    level: str = "INFO",
-    log_file: Optional[str] = "logs/bot.log",
-    log_format: str = "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
-    date_format: str = "%Y-%m-%d %H:%M:%S"
-) -> logging.Logger:
+class _SafeStreamHandler(logging.StreamHandler):
+    """StreamHandler that won't crash on emoji in Windows CP1252 terminals.
+
+    If a UnicodeEncodeError occurs the record is re-emitted with non-ASCII
+    characters replaced by '?' so the message still appears in the terminal.
     """
-    Setup and configure logger
-
-    Args:
-        name: Logger name
-        level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
-        log_file: Path to log file (None for console only)
-        log_format: Log message format
-        date_format: Date format for timestamps
-
-    Returns:
-        Configured logger instance
-    """
-    logger = logging.getLogger(name)
-    logger.setLevel(getattr(logging, level.upper(), logging.INFO))
-
-    # Remove existing handlers
-    logger.handlers.clear()
-
-    # Create formatter
-    formatter = logging.Formatter(log_format, datefmt=date_format)
-
-    # Console handler
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
-
-    # File handler
-    if log_file:
-        log_path = Path(log_file)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-
-        file_handler = logging.handlers.RotatingFileHandler(
-            log_file,
-            maxBytes=10 * 1024 * 1024,  # 10MB
-            backupCount=5,
-            encoding='utf-8'
-        )
-        file_handler.setLevel(logging.DEBUG)
-        file_handler.setFormatter(formatter)
-        logger.addHandler(file_handler)
-
-    return logger
+    def emit(self, record):
+        try:
+            super().emit(record)
+        except UnicodeEncodeError:
+            try:
+                record = logging.makeLogRecord(record.__dict__)
+                encoding = getattr(self.stream, 'encoding', 'ascii') or 'ascii'
+                record.msg = str(record.msg).encode(encoding, errors='replace').decode('ascii')
+                record.args = None
+                super().emit(record)
+            except Exception:
+                self.handleError(record)
 
 
 class BotLogger:
-    """Centralized logger for bot operations"""
+    """Custom logger for Stoat bot"""
 
-    def __init__(self, config: dict):
-        """Initialize bot logger with configuration"""
-        self.logger = setup_logger(
-            level=config.get("level", "INFO"),
-            log_file=config.get("file", "logs/bot.log"),
-            log_format=config.get("format", "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s"),
-            date_format=config.get("date_format", "%Y-%m-%d %H:%M:%S")
+    def __init__(self, config: Dict[str, Any] = None):
+        self.config = config or {}
+        self.logger = self._setup_logger()
+
+    def _setup_logger(self) -> logging.Logger:
+        """Setup logger with handlers"""
+        logger = logging.getLogger("Logiq")
+        level = os.getenv('LOG_LEVEL', self.config.get('level', 'INFO'))
+        logger.setLevel(getattr(logging, level))
+
+        # Console handler — SafeStreamHandler replaces un-encodable chars with '?'
+        # so emoji log lines never crash on Windows CP1252 terminals
+        console_handler = _SafeStreamHandler(sys.stdout)
+        console_handler.setLevel(getattr(logging, level))
+
+        # Formatter
+        formatter = logging.Formatter(
+            '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
         )
+        console_handler.setFormatter(formatter)
 
-    def debug(self, message: str) -> None:
-        """Log debug message"""
-        self.logger.debug(message)
+        logger.addHandler(console_handler)
+        logger.propagate = False  # prevent root logger double-emitting (avoids CP1252 crash)
 
-    def info(self, message: str) -> None:
-        """Log info message"""
-        self.logger.info(message)
+        # File handler (optional)
+        log_file = self.config.get('file')
+        if log_file:
+            os.makedirs(os.path.dirname(log_file) or '.', exist_ok=True)
+            file_handler = logging.FileHandler(log_file)
+            file_handler.setLevel(getattr(logging, level))
+            file_handler.setFormatter(formatter)
+            logger.addHandler(file_handler)
 
-    def warning(self, message: str) -> None:
-        """Log warning message"""
-        self.logger.warning(message)
+        return logger
 
-    def error(self, message: str, exc_info: bool = False) -> None:
-        """Log error message"""
-        self.logger.error(message, exc_info=exc_info)
+    def debug(self, msg, *args, **kwargs):
+        self.logger.debug(msg, *args, **kwargs)
 
-    def critical(self, message: str, exc_info: bool = False) -> None:
-        """Log critical message"""
-        self.logger.critical(message, exc_info=exc_info)
+    def info(self, msg, *args, **kwargs):
+        self.logger.info(msg, *args, **kwargs)
 
-    def command(self, user: str, command: str, guild: str) -> None:
-        """Log command execution"""
-        self.info(f"Command '{command}' executed by {user} in {guild}")
+    def warning(self, msg, *args, **kwargs):
+        self.logger.warning(msg, *args, **kwargs)
 
-    def event(self, event_name: str, details: str = "") -> None:
-        """Log event"""
-        self.info(f"Event '{event_name}': {details}")
+    def error(self, msg, *args, **kwargs):
+        self.logger.error(msg, *args, **kwargs)
 
-    def cog_load(self, cog_name: str) -> None:
-        """Log cog loading"""
-        self.info(f"Loaded cog: {cog_name}")
+    def critical(self, msg, *args, **kwargs):
+        self.logger.critical(msg, *args, **kwargs)
 
-    def cog_unload(self, cog_name: str) -> None:
-        """Log cog unloading"""
-        self.info(f"Unloaded cog: {cog_name}")
+    def __getattr__(self, name):
+        return getattr(self.logger, name)
+    
+def setup_logger(config=None):
+    """
+    Backwards-compatible helper expected by utils.__init__.
+    Returns the configured logger instance.
+    """
+    return BotLogger(config).logger
